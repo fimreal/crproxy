@@ -940,7 +940,13 @@
 
             .tab-btn {
                 flex: 1;
+                min-width: 0;
+                flex-direction: column;
                 justify-content: center;
+                gap: 4px;
+                padding: 8px 4px;
+                font-size: 12px;
+                text-align: center;
             }
 
             .app-header .container {
@@ -949,6 +955,58 @@
 
             .container {
                 padding: 16px;
+            }
+        }
+
+        /* Registry 表格：窄屏下堆叠成卡片式行，避免横向溢出裁掉操作列 */
+        @media (max-width: 768px) {
+            #registry-table thead {
+                display: none;
+            }
+
+            #registry-table,
+            #registry-table tbody,
+            #registry-table tr,
+            #registry-table td {
+                display: block;
+                width: 100%;
+            }
+
+            #registry-table tr {
+                border: 1px solid var(--card-border);
+                border-radius: var(--radius);
+                margin-bottom: 12px;
+                padding: 8px 0;
+            }
+
+            #registry-table tr:last-child {
+                margin-bottom: 0;
+            }
+
+            #registry-table td {
+                border-bottom: none;
+                padding: 6px 12px;
+                overflow-wrap: anywhere;
+            }
+
+            #registry-table td:empty {
+                display: none;
+            }
+
+            #registry-table td[data-label]::before {
+                content: attr(data-label);
+                display: block;
+                margin-bottom: 2px;
+                font-size: 11px;
+                font-weight: 500;
+                color: var(--foreground-muted);
+                text-transform: uppercase;
+                letter-spacing: 0.05em;
+            }
+
+            #registry-table td .btn {
+                width: 100%;
+                justify-content: center;
             }
         }
 
@@ -2348,12 +2406,10 @@
                         : `<span class="dim" data-i18n="proxyAddrUnavailable">${I18n.t('proxyAddrUnavailable')}</span>`;
                     tbody.innerHTML += `
                         <tr>
-                            <td><strong>${escapeHtml(displayName)}</strong>${badge}</td>
-                            <td>${escapeHtml(url)}</td>
-                            <td>${proxyCell}</td>
-                            <td>
-                                ${canDelete ? `<button class="btn btn-danger" data-registry="${escapeHtml(name)}" onclick="deleteRegistry(this.dataset.registry)">${I18n.t('delete')}</button>` : ''}
-                            </td>
+                            <td data-label="${I18n.t('registryName')}"><strong>${escapeHtml(displayName)}</strong>${badge}</td>
+                            <td data-label="URL">${escapeHtml(url)}</td>
+                            <td data-label="${I18n.t('proxyAddress')}">${proxyCell}</td>
+                            ${canDelete ? `<td><button class="btn btn-danger" data-registry="${escapeHtml(name)}" onclick="deleteRegistry(this.dataset.registry)">${I18n.t('delete')}</button></td>` : '<td></td>'}
                         </tr>
                     `;
                 }
