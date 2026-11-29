@@ -14,10 +14,26 @@ import (
 	"time"
 )
 
-// ClientStats 客户端统计（请求数 + 流量）
+// ClientStats 客户端统计（请求数 + 流量 + 成功响应数）
 type ClientStats struct {
-	Requests int64 `json:"requests"`
-	Bytes    int64 `json:"bytes"`
+	Requests  int64 `json:"requests"`
+	Bytes     int64 `json:"bytes"`
+	Successes int64 `json:"successes,omitempty"`
+}
+
+// 探测流量判定阈值：请求数不超过 probeMaxRequests、流量不超过 probeMaxBytes、
+// 且从未收到过成功响应（2xx/3xx）的客户端 IP 视为扫描/探测，不在客户端列表中
+// 展示。原始计数完整保留：该 IP 之后一旦出现成功响应或流量增长，会连同历史
+// 数据重新出现。正常的小请求客户端（如 docker login，请求少但有 200 响应）
+// 不受影响。
+const (
+	probeMaxRequests int64 = 5
+	probeMaxBytes    int64 = 1024
+)
+
+// isProbeClient 判定一个客户端聚合条目是否为探测流量。
+func isProbeClient(requests, bytes, successes int64) bool {
+	return successes == 0 && requests <= probeMaxRequests && bytes <= probeMaxBytes
 }
 
 // StatsCollector 统计收集器
@@ -144,6 +160,9 @@ func (sc *StatsCollector) LoadFromFile() error {
 				if b, ok := val["bytes"].(float64); ok {
 					s.Bytes = int64(b)
 				}
+				if n, ok := val["successes"].(float64); ok {
+					s.Successes = int64(n)
+				}
 			}
 			sc.clientIPs.Store(k, s)
 		}
@@ -193,8 +212,9 @@ func (sc *StatsCollector) SaveToFile() error {
 	sc.clientIPs.Range(func(key, value any) bool {
 		s := value.(*ClientStats)
 		clientIPs[key.(string)] = ClientStats{
-			Requests: atomic.LoadInt64(&s.Requests),
-			Bytes:    atomic.LoadInt64(&s.Bytes),
+			Requests:  atomic.LoadInt64(&s.Requests),
+			Bytes:     atomic.LoadInt64(&s.Bytes),
+			Successes: atomic.LoadInt64(&s.Successes),
 		}
 		return true
 	})
@@ -408,6 +428,16 @@ func (sc *StatsCollector) AddClientIPBytes(ip string, bytes int) {
 	atomic.AddInt64(&s.Bytes, int64(bytes))
 }
 
+// IncrementClientIPSuccess 记录客户端 IP 收到成功响应（2xx/3xx）的次数
+func (sc *StatsCollector) IncrementClientIPSuccess(ip string) {
+	if ip == "" {
+		return
+	}
+	val, _ := sc.clientIPs.LoadOrStore(ip, &ClientStats{})
+	s := val.(*ClientStats)
+	atomic.AddInt64(&s.Successes, 1)
+}
+
 // AddBytesReceived 增加接收字节数（从上游下载的流量）
 func (sc *StatsCollector) AddBytesReceived(bytes int) {
 	atomic.AddInt64(&sc.bytesReceived, int64(bytes))
@@ -473,13 +503,20 @@ func (sc *StatsCollector) GetStats() map[string]any {
 		return true
 	})
 
-	// 收集 clientIPs
+	// 收集 clientIPs（探测流量不展示，原始计数保留）
 	clientIPs := make(map[string]ClientStats)
 	sc.clientIPs.Range(func(key, value any) bool {
 		s := value.(*ClientStats)
+		requests := atomic.LoadInt64(&s.Requests)
+		bytes := atomic.LoadInt64(&s.Bytes)
+		successes := atomic.LoadInt64(&s.Successes)
+		if isProbeClient(requests, bytes, successes) {
+			return true
+		}
 		clientIPs[key.(string)] = ClientStats{
-			Requests: atomic.LoadInt64(&s.Requests),
-			Bytes:    atomic.LoadInt64(&s.Bytes),
+			Requests:  requests,
+			Bytes:     bytes,
+			Successes: successes,
 		}
 		return true
 	})

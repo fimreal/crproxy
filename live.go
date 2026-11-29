@@ -310,11 +310,12 @@ func (t *liveTask) snapshot() liveTaskView {
 
 // liveAgg 会话内聚合（按客户端类型 / 按镜像 / 按客户端 IP）。
 type liveAgg struct {
-	Type     string
-	Requests int64
-	Bytes    int64
-	Active   int64
-	LastSeen time.Time
+	Type      string
+	Requests  int64
+	Bytes     int64
+	Active    int64
+	Successes int64
+	LastSeen  time.Time
 }
 
 // addType 记录该条目出现过的客户端类型。同一个 IP 可能用多种客户端拉取，
@@ -477,6 +478,11 @@ func (lt *LiveTracker) Finish(c *gin.Context, status int) *liveTask {
 	}
 	if t.aggIP {
 		lt.aggEndLocked(lt.ips, t.ClientIP, sent)
+		if status >= 200 && status < 400 {
+			if a, ok := lt.ips[t.ClientIP]; ok {
+				a.Successes++
+			}
+		}
 	}
 	if t.Image != "" {
 		lt.aggEndLocked(lt.images, t.Image, sent)
@@ -601,9 +607,9 @@ func (lt *LiveTracker) Snapshot() liveSnapshot {
 	for i := len(lt.history) - 1; i >= 0 && len(recent) < liveSnapshotHistory; i-- {
 		recent = append(recent, lt.history[i].snapshot())
 	}
-	clients := collectAgg(lt.clients, pendingClients, 50)
-	ips := collectAgg(lt.ips, pendingIPs, 20)
-	images := collectAgg(lt.images, pendingImages, 50)
+	clients := collectAgg(lt.clients, pendingClients, 50, false)
+	ips := collectAgg(lt.ips, pendingIPs, 20, true)
+	images := collectAgg(lt.images, pendingImages, 50, false)
 	lt.mu.RUnlock()
 
 	// 正在下载的排前面，其余按开始时间倒序
@@ -662,14 +668,19 @@ func (lt *LiveTracker) ActiveDownloads() int {
 }
 
 // collectAgg 汇总聚合表，并把在途任务的字节数合并进来。
-func collectAgg(m map[string]*liveAgg, pending map[string]int64, limit int) []liveAggView {
+// hideProbes 为 true 时跳过探测流量条目（判定见 isProbeClient），原始聚合保留。
+func collectAgg(m map[string]*liveAgg, pending map[string]int64, limit int, hideProbes bool) []liveAggView {
 	out := make([]liveAggView, 0, len(m))
 	for k, a := range m {
+		bytes := a.Bytes + pending[k]
+		if hideProbes && isProbeClient(a.Requests, bytes, a.Successes) {
+			continue
+		}
 		out = append(out, liveAggView{
 			Type:     a.Type,
 			Key:      k,
 			Requests: a.Requests,
-			Bytes:    a.Bytes + pending[k],
+			Bytes:    bytes,
 			Active:   a.Active,
 			LastSeen: a.LastSeen.UnixMilli(),
 		})

@@ -101,6 +101,9 @@ func accessLogMiddleware(statsCollector *StatsCollector) gin.HandlerFunc {
 
 			// 客户端 IP 统计
 			statsCollector.IncrementClientIP(c.ClientIP())
+			if status >= 200 && status < 400 {
+				statsCollector.IncrementClientIPSuccess(c.ClientIP())
+			}
 
 			// 流量统计（成功的请求）
 			if status >= 200 && status < 400 && size > 0 {
