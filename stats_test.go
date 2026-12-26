@@ -4,8 +4,11 @@
 package main
 
 import (
+	"fmt"
 	"net/http/httptest"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/gin-gonic/gin"
 )
@@ -190,4 +193,516 @@ func TestAccessLogProbeFiltering(t *testing.T) {
 	if s, ok := clientIPs[loginIP]; !ok || s.Requests != 2 || s.Successes != 1 {
 		t.Errorf("正常客户端统计异常: %+v, ok=%v", s, ok)
 	}
+}
+
+func assertStatsSnapshot(
+	t *testing.T,
+	label string,
+	snap map[string]any,
+	wantReqs, wantSent, wantRecv int64,
+	clientType string, wantClient ClientStats,
+	clientIP string, wantIP ClientStats,
+	image string, wantImage int64,
+) {
+	t.Helper()
+	if got := snap["totalRequests"]; got != wantReqs {
+		t.Errorf("%s: totalRequests = %v, want %d", label, got, wantReqs)
+	}
+	if got := snap["bytesSent"]; got != wantSent {
+		t.Errorf("%s: bytesSent = %v, want %d", label, got, wantSent)
+	}
+	if got := snap["bytesReceived"]; got != wantRecv {
+		t.Errorf("%s: bytesReceived = %v, want %d", label, got, wantRecv)
+	}
+	clients := snap["clients"].(map[string]ClientStats)
+	if got := clients[clientType]; got != wantClient {
+		t.Errorf("%s: clients[%q] = %+v, want %+v", label, clientType, got, wantClient)
+	}
+	clientIPs := snap["clientIPs"].(map[string]ClientStats)
+	if got := clientIPs[clientIP]; got != wantIP {
+		t.Errorf("%s: clientIPs[%q] = %+v, want %+v", label, clientIP, got, wantIP)
+	}
+	images := snap["images"].(map[string]int64)
+	if got := images[image]; got != wantImage {
+		t.Errorf("%s: images[%q] = %d, want %d", label, image, got, wantImage)
+	}
+}
+
+// 回归：大量历史 IP 使 GetStats 扫描耗时与请求结束重叠时，
+// 每笔已完成写入在下载中、结算重叠、结算后任意快照中都必须恰好计一次（不双计、不漏计）。
+func TestStatsFinishOverlap(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	lt := newLiveTracker()
+	sc := NewStatsCollector()
+	sc.SetLiveTracker(lt)
+
+	const historyCount = 4096
+	for i := 0; i < historyCount; i++ {
+		sc.IncrementClientIP(fmt.Sprintf("2001:db8::%x", i))
+		sc.IncrementRequests()
+	}
+
+	const (
+		size     = 65536
+		clientIP = "198.51.100.42"
+	)
+	written, finish, done := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	r := gin.New()
+	r.Use(accessLogMiddleware(sc))
+	r.GET("/v2/*path", func(c *gin.Context) {
+		metricAttachWriter(c)
+		_, _ = c.Writer.Write(make([]byte, size))
+		close(written)
+		<-finish
+	})
+
+	req := httptest.NewRequest("GET", "/v2/demo/blobs/sha256:abc", nil)
+	req.Header.Set("User-Agent", "docker/26.1.0")
+	req.RemoteAddr = clientIP + ":54321"
+	go func() {
+		defer close(done)
+		r.ServeHTTP(httptest.NewRecorder(), req)
+	}()
+
+	<-written
+	before := sc.GetStats()
+	timer := time.AfterFunc(time.Millisecond, func() { close(finish) })
+	defer timer.Stop()
+	during := sc.GetStats()
+	<-done
+	after := sc.GetStats()
+
+	wantClient := ClientStats{Requests: 1, Bytes: size}
+	wantIP := ClientStats{Requests: 1, Bytes: size, Successes: 1}
+	for _, tc := range []struct {
+		name string
+		snap map[string]any
+	}{
+		{"before", before},
+		{"during", during},
+		{"after", after},
+	} {
+		assertStatsSnapshot(t, tc.name, tc.snap,
+			historyCount+1, size, size,
+			"docker", wantClient,
+			clientIP, wantIP,
+			"demo", 1,
+		)
+	}
+	if got := before["activeConns"]; got != int64(1) {
+		t.Errorf("before: activeConns = %v, want 1", got)
+	}
+	if got := after["activeConns"]; got != int64(0) {
+		t.Errorf("after: activeConns = %v, want 0", got)
+	}
+}
+
+// 确定性时序回归测试：通过钩子精确控制「在途采样 -> 累计扫描」与「移出在途 -> 写入累计」两个重叠窗口，
+// 验证双向互斥，确保既不会双计也不会漏计，同时覆盖收发字节、缓存命中及客户端/IP/镜像分项。
+func TestStatsFinishOverlapControlled(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	t.Run("SnapshotBlocksFinishNoDoubleCount", func(t *testing.T) {
+		lt := newLiveTracker()
+		sc := NewStatsCollector()
+		sc.SetLiveTracker(lt)
+
+		const (
+			sentSize = 65536
+			recvSize = 70000
+			clientIP = "198.51.100.50"
+		)
+		written, finish, done := make(chan struct{}), make(chan struct{}), make(chan struct{})
+		r := gin.New()
+		r.Use(accessLogMiddleware(sc))
+		r.GET("/v2/*path", func(c *gin.Context) {
+			metricAttachWriter(c)
+			liveTaskOf(c).addRecv(recvSize)
+			_, _ = c.Writer.Write(make([]byte, sentSize))
+			close(written)
+			<-finish
+		})
+
+		req := httptest.NewRequest("GET", "/v2/library/alpine/blobs/sha256:aaa", nil)
+		req.Header.Set("User-Agent", "docker/26.1.0")
+		req.RemoteAddr = clientIP + ":50001"
+		go func() {
+			defer close(done)
+			r.ServeHTTP(httptest.NewRecorder(), req)
+		}()
+
+		<-written
+		before := sc.GetStats()
+
+		// 让 GetStats 在采样完在途数据、读取累计数据前暂停，同时触发请求结算
+		enteredScan, releaseScan := make(chan struct{}), make(chan struct{})
+		var hookOnce sync.Once
+		sc.onAfterPendingScan = func() {
+			hookOnce.Do(func() {
+				close(enteredScan)
+				<-releaseScan
+			})
+		}
+
+		duringCh := make(chan map[string]any, 1)
+		go func() {
+			duringCh <- sc.GetStats()
+		}()
+
+		<-enteredScan
+		close(finish)
+
+		// 结算必须等待 GetStats 释放读锁，绝不能在快照中途落库造成双计
+		select {
+		case <-done:
+			t.Fatal("请求结算在 GetStats 持锁期间提前完成，存在双计风险")
+		case <-time.After(20 * time.Millisecond):
+		}
+
+		close(releaseScan)
+		during := <-duringCh
+		<-done
+		sc.onAfterPendingScan = nil
+		after := sc.GetStats()
+
+		wantClient := ClientStats{Requests: 1, Bytes: sentSize}
+		wantIP := ClientStats{Requests: 1, Bytes: sentSize, Successes: 1}
+		for _, tc := range []struct {
+			name        string
+			snap        map[string]any
+			activeConns int64
+		}{
+			{"before", before, 1},
+			{"during", during, 1},
+			{"after", after, 0},
+		} {
+			assertStatsSnapshot(t, tc.name, tc.snap,
+				1, sentSize, recvSize,
+				"docker", wantClient,
+				clientIP, wantIP,
+				"library/alpine", 1,
+			)
+			if got := tc.snap["activeConns"]; got != tc.activeConns {
+				t.Errorf("%s: activeConns = %v, want %d", tc.name, got, tc.activeConns)
+			}
+		}
+	})
+
+	t.Run("FinishBlocksSnapshotNoUndercount", func(t *testing.T) {
+		lt := newLiveTracker()
+		sc := NewStatsCollector()
+		sc.SetLiveTracker(lt)
+
+		const (
+			sentSize = 65536
+			recvSize = 65536
+			clientIP = "198.51.100.51"
+		)
+		written, finish, done := make(chan struct{}), make(chan struct{}), make(chan struct{})
+		r := gin.New()
+		r.Use(accessLogMiddleware(sc))
+		r.GET("/v2/*path", func(c *gin.Context) {
+			metricAttachWriter(c)
+			liveTaskOf(c).addRecv(recvSize)
+			_, _ = c.Writer.Write(make([]byte, sentSize))
+			close(written)
+			<-finish
+		})
+
+		req := httptest.NewRequest("GET", "/v2/library/nginx/blobs/sha256:bbb", nil)
+		req.Header.Set("User-Agent", "containerd/1.7.0")
+		req.RemoteAddr = clientIP + ":50002"
+		go func() {
+			defer close(done)
+			r.ServeHTTP(httptest.NewRecorder(), req)
+		}()
+
+		<-written
+		before := sc.GetStats()
+
+		// 让结算在「已移出在途表、尚未写入累计统计」之间暂停，同时触发 GetStats
+		afterLiveFinish, releaseCommit := make(chan struct{}), make(chan struct{})
+		var hookOnce sync.Once
+		sc.onAfterLiveFinish = func() {
+			hookOnce.Do(func() {
+				close(afterLiveFinish)
+				<-releaseCommit
+			})
+		}
+
+		close(finish)
+		<-afterLiveFinish
+
+		duringCh := make(chan map[string]any, 1)
+		go func() {
+			duringCh <- sc.GetStats()
+		}()
+
+		// GetStats 必须等待结算写完累计统计后再读取，绝不能看到「移出在途但未入累计」的空窗
+		select {
+		case snap := <-duringCh:
+			t.Fatalf("GetStats 在结算空窗期提前返回，存在漏计风险: %+v", snap)
+		case <-time.After(20 * time.Millisecond):
+		}
+
+		close(releaseCommit)
+		during := <-duringCh
+		<-done
+		sc.onAfterLiveFinish = nil
+		after := sc.GetStats()
+
+		wantClient := ClientStats{Requests: 1, Bytes: sentSize}
+		wantIP := ClientStats{Requests: 1, Bytes: sentSize, Successes: 1}
+		for _, tc := range []struct {
+			name        string
+			snap        map[string]any
+			activeConns int64
+		}{
+			{"before", before, 1},
+			{"during", during, 0},
+			{"after", after, 0},
+		} {
+			assertStatsSnapshot(t, tc.name, tc.snap,
+				1, sentSize, recvSize,
+				"containerd", wantClient,
+				clientIP, wantIP,
+				"library/nginx", 1,
+			)
+			if got := tc.snap["activeConns"]; got != tc.activeConns {
+				t.Errorf("%s: activeConns = %v, want %d", tc.name, got, tc.activeConns)
+			}
+		}
+	})
+
+	t.Run("CacheHitOverlapKeepsZeroBytesReceived", func(t *testing.T) {
+		lt := newLiveTracker()
+		sc := NewStatsCollector()
+		sc.SetLiveTracker(lt)
+
+		const (
+			sentSize = 32768
+			clientIP = "198.51.100.52"
+		)
+		written, finish, done := make(chan struct{}), make(chan struct{}), make(chan struct{})
+		r := gin.New()
+		r.Use(accessLogMiddleware(sc))
+		r.GET("/v2/*path", func(c *gin.Context) {
+			metricAttachWriter(c)
+			c.Header("X-Cache", "HIT")
+			_, _ = c.Writer.Write(make([]byte, sentSize))
+			close(written)
+			<-finish
+		})
+
+		req := httptest.NewRequest("GET", "/v2/library/redis/blobs/sha256:ccc", nil)
+		req.Header.Set("User-Agent", "podman/5.0.0")
+		req.RemoteAddr = clientIP + ":50003"
+		go func() {
+			defer close(done)
+			r.ServeHTTP(httptest.NewRecorder(), req)
+		}()
+
+		<-written
+		before := sc.GetStats()
+
+		afterLiveFinish, releaseCommit := make(chan struct{}), make(chan struct{})
+		var hookOnce sync.Once
+		sc.onAfterLiveFinish = func() {
+			hookOnce.Do(func() {
+				close(afterLiveFinish)
+				<-releaseCommit
+			})
+		}
+		close(finish)
+		<-afterLiveFinish
+
+		duringCh := make(chan map[string]any, 1)
+		go func() { duringCh <- sc.GetStats() }()
+		time.Sleep(10 * time.Millisecond)
+		close(releaseCommit)
+
+		during := <-duringCh
+		<-done
+		sc.onAfterLiveFinish = nil
+		after := sc.GetStats()
+
+		wantClient := ClientStats{Requests: 1, Bytes: sentSize}
+		wantIP := ClientStats{Requests: 1, Bytes: sentSize, Successes: 1}
+		for _, tc := range []struct {
+			name string
+			snap map[string]any
+		}{
+			{"before", before},
+			{"during", during},
+			{"after", after},
+		} {
+			assertStatsSnapshot(t, tc.name, tc.snap,
+				1, sentSize, 0,
+				"podman", wantClient,
+				clientIP, wantIP,
+				"library/redis", 1,
+			)
+		}
+		if got := after["cacheHits"]; got != int64(1) {
+			t.Errorf("after: cacheHits = %v, want 1", got)
+		}
+	})
+
+	t.Run("ConcurrentFinishesSnapshotsAndPersistenceInvariants", func(t *testing.T) {
+		lt := newLiveTracker()
+		sc := NewStatsCollector()
+		sc.SetLiveTracker(lt)
+		dir := t.TempDir()
+		sc.SetStatsDir(dir)
+
+		const (
+			workers   = 12
+			chunkSize = 4096
+		)
+		r := gin.New()
+		r.Use(accessLogMiddleware(sc))
+		r.GET("/v2/*path", func(c *gin.Context) {
+			metricAttachWriter(c)
+			if c.Query("hit") == "1" {
+				c.Header("X-Cache", "HIT")
+			} else {
+				liveTaskOf(c).addRecv(chunkSize)
+			}
+			_, _ = c.Writer.Write(make([]byte, chunkSize))
+		})
+
+		var expectedSent, expectedRecv int64
+		for i := 0; i < workers; i++ {
+			expectedSent += chunkSize
+			if i%2 != 0 {
+				expectedRecv += chunkSize
+			}
+		}
+
+		stop := make(chan struct{})
+		errCh := make(chan string, 1)
+		reportErr := func(msg string) {
+			select {
+			case errCh <- msg:
+			default:
+			}
+		}
+
+		var poller sync.WaitGroup
+		poller.Add(1)
+		go func() {
+			defer poller.Done()
+			for {
+				select {
+				case <-stop:
+					return
+				default:
+					snap := sc.GetStats()
+					reqs := snap["totalRequests"].(int64)
+					sent := snap["bytesSent"].(int64)
+					recv := snap["bytesReceived"].(int64)
+					clients := snap["clients"].(map[string]ClientStats)
+					clientIPs := snap["clientIPs"].(map[string]ClientStats)
+
+					var sumClientReqs, sumClientBytes, sumIPBytes int64
+					for _, cs := range clients {
+						sumClientReqs += cs.Requests
+						sumClientBytes += cs.Bytes
+					}
+					for _, cs := range clientIPs {
+						sumIPBytes += cs.Bytes
+					}
+
+					if reqs > workers {
+						reportErr(fmt.Sprintf("totalRequests=%d 超过上限 %d（疑似双计）", reqs, workers))
+						return
+					}
+					if sent > expectedSent {
+						reportErr(fmt.Sprintf("bytesSent=%d 超过上限 %d（疑似双计）", sent, expectedSent))
+						return
+					}
+					if recv > expectedRecv {
+						reportErr(fmt.Sprintf("bytesReceived=%d 超过上限 %d（疑似双计）", recv, expectedRecv))
+						return
+					}
+					if sumClientReqs != reqs {
+						reportErr(fmt.Sprintf("客户端请求和=%d != totalRequests=%d", sumClientReqs, reqs))
+						return
+					}
+					if sumClientBytes != sent {
+						reportErr(fmt.Sprintf("客户端字节和=%d != bytesSent=%d", sumClientBytes, sent))
+						return
+					}
+					if sumIPBytes != sent {
+						reportErr(fmt.Sprintf("IP字节和=%d != bytesSent=%d", sumIPBytes, sent))
+						return
+					}
+					_ = sc.SaveToFile()
+				}
+			}
+		}()
+
+		var wg sync.WaitGroup
+		for i := 0; i < workers; i++ {
+			wg.Add(1)
+			go func(i int) {
+				defer wg.Done()
+				path := fmt.Sprintf("/v2/org/app%d/blobs/sha256:layer%d", i%3, i)
+				if i%2 == 0 {
+					path += "?hit=1"
+				}
+				req := httptest.NewRequest("GET", path, nil)
+				if i%2 == 0 {
+					req.Header.Set("User-Agent", "docker/26.1.0")
+				} else {
+					req.Header.Set("User-Agent", "containerd/1.7.0")
+				}
+				req.RemoteAddr = fmt.Sprintf("198.51.100.%d:45000", 100+i%4)
+				r.ServeHTTP(httptest.NewRecorder(), req)
+			}(i)
+		}
+		wg.Wait()
+		close(stop)
+		poller.Wait()
+
+		select {
+		case msg := <-errCh:
+			t.Fatal(msg)
+		default:
+		}
+
+		final := sc.GetStats()
+		if got := final["totalRequests"]; got != int64(workers) {
+			t.Errorf("final totalRequests = %v, want %d", got, workers)
+		}
+		if got := final["bytesSent"]; got != expectedSent {
+			t.Errorf("final bytesSent = %v, want %d", got, expectedSent)
+		}
+		if got := final["bytesReceived"]; got != expectedRecv {
+			t.Errorf("final bytesReceived = %v, want %d", got, expectedRecv)
+		}
+		if got := final["activeConns"]; got != int64(0) {
+			t.Errorf("final activeConns = %v, want 0", got)
+		}
+
+		// 最终持久化并重加载，确认持久累计值同样无重复或丢失
+		if err := sc.SaveToFile(); err != nil {
+			t.Fatalf("SaveToFile 失败: %v", err)
+		}
+		restored := NewStatsCollector()
+		restored.SetStatsDir(dir)
+		if err := restored.LoadFromFile(); err != nil {
+			t.Fatalf("LoadFromFile 失败: %v", err)
+		}
+		restoredStats := restored.GetStats()
+		if got := restoredStats["totalRequests"]; got != int64(workers) {
+			t.Errorf("restored totalRequests = %v, want %d", got, workers)
+		}
+		if got := restoredStats["bytesSent"]; got != expectedSent {
+			t.Errorf("restored bytesSent = %v, want %d", got, expectedSent)
+		}
+		if got := restoredStats["bytesReceived"]; got != expectedRecv {
+			t.Errorf("restored bytesReceived = %v, want %d", got, expectedRecv)
+		}
+	})
 }

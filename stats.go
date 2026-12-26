@@ -12,6 +12,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/gin-gonic/gin"
 )
 
 // ClientStats 客户端统计（请求数 + 流量 + 成功响应数）
@@ -38,6 +40,7 @@ func isProbeClient(requests, bytes, successes int64) bool {
 
 // StatsCollector 统计收集器
 type StatsCollector struct {
+	mu            sync.RWMutex // 同步在途任务结算与累计统计快照/持久化，保证每笔流量在快照中恰好计一次
 	totalRequests int64
 	cacheHits     int64
 	cacheMisses   int64
@@ -51,6 +54,10 @@ type StatsCollector struct {
 	activeConns   int64    // 当前活跃连接数
 	statsDir      string
 	live          *LiveTracker // 可选：绑定实时采集器后，GetStats 会叠加在途下载字节
+
+	// 可选测试钩子：仅用于确定性验证结算与快照重叠时序，生产路径始终为 nil。
+	onAfterPendingScan func()
+	onAfterLiveFinish  func()
 }
 
 // statsFileName 统计文件名
@@ -70,7 +77,16 @@ func (sc *StatsCollector) SetStatsDir(dir string) {
 
 // SetLiveTracker 绑定实时采集器，使 GetStats 在请求进行期间也能反映在途流量。
 func (sc *StatsCollector) SetLiveTracker(lt *LiveTracker) {
+	sc.mu.Lock()
 	sc.live = lt
+	sc.mu.Unlock()
+}
+
+func (sc *StatsCollector) liveTracker() *LiveTracker {
+	sc.mu.RLock()
+	lt := sc.live
+	sc.mu.RUnlock()
+	return lt
 }
 
 // LoadFromFile 从文件加载统计数据
@@ -94,6 +110,7 @@ func (sc *StatsCollector) LoadFromFile() error {
 		return err
 	}
 
+	sc.mu.Lock()
 	// 恢复基本计数器
 	if v, ok := raw["totalRequests"].(float64); ok {
 		atomic.StoreInt64(&sc.totalRequests, int64(v))
@@ -173,6 +190,7 @@ func (sc *StatsCollector) LoadFromFile() error {
 			sc.clientIPs.Store(k, s)
 		}
 	}
+	sc.mu.Unlock()
 
 	slog.Info("loaded stats from file", "path", filePath)
 	return nil
@@ -188,6 +206,7 @@ func (sc *StatsCollector) SaveToFile() error {
 		return err
 	}
 
+	sc.mu.RLock()
 	// 收集 clients
 	clients := make(map[string]ClientStats)
 	sc.clients.Range(func(key, value any) bool {
@@ -248,6 +267,7 @@ func (sc *StatsCollector) SaveToFile() error {
 		BytesReceived: atomic.LoadInt64(&sc.bytesReceived),
 		SavedAt:       time.Now().Format(time.RFC3339),
 	}
+	sc.mu.RUnlock()
 
 	data, err := json.MarshalIndent(saved, "", "  ")
 	if err != nil {
@@ -386,9 +406,13 @@ func (sc *StatsCollector) IncrementClient(clientType string) {
 
 // AddClientBytes 增加客户端类型的流量统计
 func (sc *StatsCollector) AddClientBytes(clientType string, bytes int) {
+	sc.addClientBytes64(clientType, int64(bytes))
+}
+
+func (sc *StatsCollector) addClientBytes64(clientType string, bytes int64) {
 	val, _ := sc.clients.LoadOrStore(clientType, &ClientStats{})
 	s := val.(*ClientStats)
-	atomic.AddInt64(&s.Bytes, int64(bytes))
+	atomic.AddInt64(&s.Bytes, bytes)
 }
 
 // IncrementUpstream 增加上游主机计数
@@ -426,12 +450,16 @@ func (sc *StatsCollector) IncrementClientIP(ip string) {
 
 // AddClientIPBytes 增加客户端 IP 的流量统计
 func (sc *StatsCollector) AddClientIPBytes(ip string, bytes int) {
+	sc.addClientIPBytes64(ip, int64(bytes))
+}
+
+func (sc *StatsCollector) addClientIPBytes64(ip string, bytes int64) {
 	if ip == "" {
 		return
 	}
 	val, _ := sc.clientIPs.LoadOrStore(ip, &ClientStats{})
 	s := val.(*ClientStats)
-	atomic.AddInt64(&s.Bytes, int64(bytes))
+	atomic.AddInt64(&s.Bytes, bytes)
 }
 
 // IncrementClientIPSuccess 记录客户端 IP 收到成功响应（2xx/3xx）的次数
@@ -480,16 +508,133 @@ func (sc *StatsCollector) GetBytesRate() int64 {
 	return int64(tx)
 }
 
+// completedRequestStats 描述一次已完成代理请求要写入累计统计的数据。
+type completedRequestStats struct {
+	status       int
+	fallbackSize int64
+	cacheStatus  string
+	clientType   string
+	clientIP     string
+	upstreamHost string
+	imageName    string
+}
+
+// beginTrackedRequest 在写锁下登记在途任务并递增活跃连接数，
+// 保证 GetStats 中的活跃连接数与在途任务数一致。
+// 锁顺序恒定为 sc.mu -> tracker.mu，避免死锁。
+func (sc *StatsCollector) beginTrackedRequest(tracker *LiveTracker, c *gin.Context) {
+	sc.mu.Lock()
+	if tracker != nil {
+		tracker.Begin(c)
+	}
+	sc.IncrementActiveConns()
+	sc.mu.Unlock()
+}
+
+// finishTrackedRequest 在同一写锁内原子完成「移出在途表」与「写入累计统计」，
+// 与 GetStats 的读锁互斥，确保每笔请求在任意一次快照中恰好计一次（既不双计也不漏计）。
+// 锁顺序恒定为 sc.mu -> tracker.mu。
+func (sc *StatsCollector) finishTrackedRequest(
+	tracker *LiveTracker,
+	c *gin.Context,
+	status int,
+	recordStats bool,
+	req *completedRequestStats,
+) int64 {
+	sc.mu.Lock()
+	defer sc.mu.Unlock()
+
+	sc.DecrementActiveConns()
+
+	var task *liveTask
+	if tracker != nil {
+		task = tracker.Finish(c, status)
+	}
+	if task == nil {
+		task = liveTaskOf(c)
+	}
+
+	if sc.onAfterLiveFinish != nil {
+		sc.onAfterLiveFinish()
+	}
+
+	if !recordStats || req == nil {
+		return 0
+	}
+
+	size := req.fallbackSize
+	if task != nil && task.size() > 0 {
+		size = task.size()
+	}
+
+	sc.IncrementRequests()
+
+	// 缓存统计（只统计成功的请求）
+	if req.status >= 200 && req.status < 400 {
+		switch req.cacheStatus {
+		case "HIT":
+			sc.IncrementCacheHits()
+		case "MISS":
+			sc.IncrementCacheMisses()
+		}
+	}
+
+	// 客户端类型统计（所有请求）
+	sc.IncrementClient(req.clientType)
+
+	// 上游统计（所有请求）
+	if req.upstreamHost != "" {
+		sc.IncrementUpstream(req.upstreamHost)
+	}
+
+	// 镜像统计（所有请求）
+	sc.IncrementImage(req.imageName)
+
+	// 客户端 IP 统计
+	sc.IncrementClientIP(req.clientIP)
+	if req.status >= 200 && req.status < 400 {
+		sc.IncrementClientIPSuccess(req.clientIP)
+	}
+
+	// 流量统计（成功的请求）
+	if req.status >= 200 && req.status < 400 && size > 0 {
+		atomic.AddInt64(&sc.bytesSent, size)
+
+		// 接收流量统计：优先用真正从上游读到的字节数，
+		// 缓存命中的请求读到的上游字节为 0，天然不会计入。
+		if recv := taskRecvBytes(task); recv > 0 {
+			atomic.AddInt64(&sc.bytesReceived, recv)
+		} else if req.cacheStatus != "HIT" {
+			atomic.AddInt64(&sc.bytesReceived, size)
+		}
+
+		// 按客户端类型和 IP 统计流量
+		sc.addClientBytes64(req.clientType, size)
+		sc.addClientIPBytes64(req.clientIP, size)
+	}
+
+	return size
+}
+
 // GetStats 获取统计数据
 func (sc *StatsCollector) GetStats() map[string]any {
 	uptime := time.Since(sc.startTime)
 
+	// 持读锁同时采样在途任务与累计统计，与 finishTrackedRequest 的写锁互斥，
+	// 保证在途→累计切换期间不会出现双计或漏计。
+	sc.mu.RLock()
+	lt := sc.live
+
 	var pending livePendingStats
-	if sc.live != nil {
-		pending = sc.live.pendingStats()
+	if lt != nil {
+		pending = lt.pendingStats()
 	}
 
-	// 收集 clients（叠加在途任务）
+	if sc.onAfterPendingScan != nil {
+		sc.onAfterPendingScan()
+	}
+
+	// 收集 clients（累计部分）
 	clients := make(map[string]ClientStats)
 	sc.clients.Range(func(key, value any) bool {
 		s := value.(*ClientStats)
@@ -499,12 +644,6 @@ func (sc *StatsCollector) GetStats() map[string]any {
 		}
 		return true
 	})
-	for k, p := range pending.clients {
-		cur := clients[k]
-		cur.Requests += p.Requests
-		cur.Bytes += p.Bytes
-		clients[k] = cur
-	}
 
 	// 收集 upstreams
 	upstreams := make(map[string]int64)
@@ -513,17 +652,14 @@ func (sc *StatsCollector) GetStats() map[string]any {
 		return true
 	})
 
-	// 收集 images（叠加在途任务）
+	// 收集 images（累计部分）
 	images := make(map[string]int64)
 	sc.images.Range(func(key, value any) bool {
 		images[key.(string)] = atomic.LoadInt64(value.(*int64))
 		return true
 	})
-	for k, count := range pending.images {
-		images[k] += count
-	}
 
-	// 收集 clientIPs（叠加在途任务；无活跃请求的探测流量不展示，原始计数保留）
+	// 收集 clientIPs（累计部分）
 	mergedIPs := make(map[string]ClientStats)
 	sc.clientIPs.Range(func(key, value any) bool {
 		s := value.(*ClientStats)
@@ -534,6 +670,27 @@ func (sc *StatsCollector) GetStats() map[string]any {
 		}
 		return true
 	})
+
+	totalRequests := atomic.LoadInt64(&sc.totalRequests) + pending.activeRequests
+	cacheHits := atomic.LoadInt64(&sc.cacheHits)
+	cacheMisses := atomic.LoadInt64(&sc.cacheMisses)
+	bytesSent := atomic.LoadInt64(&sc.bytesSent) + pending.bytesSent
+	bytesReceived := atomic.LoadInt64(&sc.bytesReceived) + pending.bytesReceived
+	activeConns := atomic.LoadInt64(&sc.activeConns)
+	sc.mu.RUnlock()
+
+	// 锁外叠加在途分项、过滤探测 IP 与读取滑动速率，缩短持锁时长并避免嵌套 rateMeter.mu
+	for k, p := range pending.clients {
+		cur := clients[k]
+		cur.Requests += p.Requests
+		cur.Bytes += p.Bytes
+		clients[k] = cur
+	}
+
+	for k, count := range pending.images {
+		images[k] += count
+	}
+
 	for k, p := range pending.clientIPs {
 		cur := mergedIPs[k]
 		cur.Requests += p.Requests
@@ -551,23 +708,23 @@ func (sc *StatsCollector) GetStats() map[string]any {
 	}
 
 	rateSource := liveRate
-	if sc.live != nil {
-		rateSource = sc.live.rate
+	if lt != nil {
+		rateSource = lt.rate
 	}
 	txRate, rxRate := rateSource.rates()
 
 	return map[string]any{
-		"totalRequests": atomic.LoadInt64(&sc.totalRequests) + pending.activeRequests,
-		"cacheHits":     atomic.LoadInt64(&sc.cacheHits),
-		"cacheMisses":   atomic.LoadInt64(&sc.cacheMisses),
+		"totalRequests": totalRequests,
+		"cacheHits":     cacheHits,
+		"cacheMisses":   cacheMisses,
 		"uptime":        uptime.Seconds(),
 		"clients":       clients,
 		"upstreams":     upstreams,
 		"images":        images,
 		"clientIPs":     clientIPs,
-		"bytesSent":     atomic.LoadInt64(&sc.bytesSent) + pending.bytesSent,
-		"bytesReceived": atomic.LoadInt64(&sc.bytesReceived) + pending.bytesReceived,
-		"activeConns":   atomic.LoadInt64(&sc.activeConns),
+		"bytesSent":     bytesSent,
+		"bytesReceived": bytesReceived,
+		"activeConns":   activeConns,
 		"bytesRate":     txRate,
 		"bytesRateRx":   rxRate,
 		"rateWindow":    rateSource.windowSeconds(),
