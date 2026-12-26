@@ -105,6 +105,26 @@ type redirectTransport struct {
 	transport http.RoundTripper
 }
 
+func hasRequestBody(req *http.Request) bool {
+	if req == nil {
+		return false
+	}
+	if req.ContentLength != 0 || len(req.TransferEncoding) > 0 {
+		return true
+	}
+	return req.Body != nil && req.Body != http.NoBody
+}
+
+func isBodylessGetOrHead(req *http.Request) bool {
+	if req == nil {
+		return false
+	}
+	if req.Method != http.MethodGet && req.Method != http.MethodHead {
+		return false
+	}
+	return !hasRequestBody(req)
+}
+
 func (rt *redirectTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	// 跟踪重定向次数
 	redirectCount := 0
@@ -142,6 +162,14 @@ func (rt *redirectTransport) RoundTrip(req *http.Request) (*http.Response, error
 			return resp, nil
 		}
 
+		// 相对重定向和同主机重定向属于新增的内部跟随分支：
+		// 在关闭原响应体之前，限定仅对无请求体的 GET/HEAD 内部跟随；
+		// 其余方法或带请求体的请求直接原样返回重定向响应，避免丢弃流式上传数据。
+		newlyFollowed := !redirectURL.IsAbs() || strings.EqualFold(resolvedURL.Host, currentReq.URL.Host)
+		if newlyFollowed && !isBodylessGetOrHead(currentReq) {
+			return resp, nil
+		}
+
 		// 检查重定向次数
 		redirectCount++
 		if redirectCount >= maxRedirects {
@@ -151,23 +179,24 @@ func (rt *redirectTransport) RoundTrip(req *http.Request) (*http.Response, error
 
 		debugLog("following redirect", "count", redirectCount, "from", currentReq.URL.Host, "to", resolvedURL.Host)
 
-		// 关闭原始响应体
-		resp.Body.Close()
-
 		// 创建新的重定向请求（不能使用 req.Clone，因为会复制 RequestURI）
 		var body io.Reader
-		// 307和308重定向需要保持原始请求方法和请求体
-		if (resp.StatusCode == http.StatusTemporaryRedirect || resp.StatusCode == http.StatusPermanentRedirect) && currentReq.GetBody != nil {
-			bodyCopy, err := currentReq.GetBody()
-			if err == nil {
-				defer bodyCopy.Close()
-				body = bodyCopy
+		var bodyCloser io.Closer
+		// 307和308重定向需要保持原始请求方法和请求体；
+		// 若请求带请求体且无法无损重放，直接返回原始重定向响应给客户端。
+		if (resp.StatusCode == http.StatusTemporaryRedirect || resp.StatusCode == http.StatusPermanentRedirect) && hasRequestBody(currentReq) {
+			if currentReq.GetBody == nil {
+				return resp, nil
 			}
+			bodyCopy, err := currentReq.GetBody()
+			if err != nil {
+				return resp, nil
+			}
+			body = bodyCopy
+			bodyCloser = bodyCopy
 		}
-		// 相对重定向和同主机重定向属于新增的内部跟随分支：
-		// 保留内部跟随与流量计量，但标记整条重定向链跳过共享缓存写入，
+		// 相对重定向和同主机重定向标记整条重定向链跳过共享缓存写入，
 		// 避免把原本不会落盘的响应或带鉴权语义的响应头写入共享缓存。
-		newlyFollowed := !redirectURL.IsAbs() || strings.EqualFold(resolvedURL.Host, currentReq.URL.Host)
 		nextState := redirectState{
 			redirected:      true,
 			skipSharedCache: state.skipSharedCache || newlyFollowed,
@@ -176,8 +205,17 @@ func (rt *redirectTransport) RoundTrip(req *http.Request) (*http.Response, error
 
 		redirectReq, err := http.NewRequestWithContext(nextCtx, currentReq.Method, resolvedURL.String(), body)
 		if err != nil {
+			if bodyCloser != nil {
+				bodyCloser.Close()
+			}
 			slog.Error("failed to create redirect request", "error", err)
 			return resp, nil // 返回原始响应
+		}
+
+		// 确认会发起下一跳后再关闭原始响应体，保证未跟随或构造失败时响应体完整可读
+		resp.Body.Close()
+		if bodyCloser != nil {
+			defer bodyCloser.Close()
 		}
 
 		sameOrigin := resolvedURL.Scheme == currentReq.URL.Scheme && strings.EqualFold(resolvedURL.Host, currentReq.URL.Host)

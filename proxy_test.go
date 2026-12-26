@@ -583,3 +583,217 @@ func TestForward_401LogRedactsRedirectURLAndQuery(t *testing.T) {
 		t.Errorf("401 log leaked query parameter: %s", directLog)
 	}
 }
+
+func TestForward_SameOriginRedirectWithBodyReturnsRedirectResponse(t *testing.T) {
+	const payload = "sample layer"
+	const redirectRespBody = "please retry at redirected upload endpoint"
+
+	cases := []struct {
+		name        string
+		method      string
+		statusCode  int
+		relativeLoc bool
+	}{
+		{name: "PATCH same-origin 307", method: http.MethodPatch, statusCode: http.StatusTemporaryRedirect},
+		{name: "PATCH same-origin 308", method: http.MethodPatch, statusCode: http.StatusPermanentRedirect},
+		{name: "PUT same-origin 307", method: http.MethodPut, statusCode: http.StatusTemporaryRedirect},
+		{name: "PUT relative 308", method: http.MethodPut, statusCode: http.StatusPermanentRedirect, relativeLoc: true},
+		{name: "POST same-origin 307", method: http.MethodPost, statusCode: http.StatusTemporaryRedirect},
+		{name: "POST relative 308", method: http.MethodPost, statusCode: http.StatusPermanentRedirect, relativeLoc: true},
+		{name: "GET with body same-origin 307", method: http.MethodGet, statusCode: http.StatusTemporaryRedirect},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			origDir := CacheDir
+			origSuffix := DomainSuffix
+			origMap := GetRegistryMap()
+			t.Cleanup(func() {
+				CacheDir = origDir
+				DomainSuffix = origSuffix
+				SetRegistryMap(origMap)
+			})
+
+			CacheDir = t.TempDir()
+			DomainSuffix = ""
+
+			var firstHopHits atomic.Int32
+			var secondHopHits atomic.Int32
+			var wantLocation string
+
+			reg := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				b, err := io.ReadAll(r.Body)
+				if err != nil {
+					t.Errorf("read upstream body: %v", err)
+				}
+				switch r.URL.Path {
+				case "/v2/demo/blobs/uploads/one":
+					firstHopHits.Add(1)
+					if r.Method != tc.method {
+						t.Errorf("first hop method = %s, want %s", r.Method, tc.method)
+					}
+					if string(b) != payload {
+						t.Errorf("first hop body = %q (%d bytes), want %q (%d bytes)", string(b), len(b), payload, len(payload))
+					}
+					loc := "http://" + r.Host + "/v2/demo/blobs/uploads/two"
+					if tc.relativeLoc {
+						loc = "/v2/demo/blobs/uploads/two"
+					}
+					wantLocation = loc
+					w.Header().Set("Location", loc)
+					w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+					w.WriteHeader(tc.statusCode)
+					_, _ = io.WriteString(w, redirectRespBody)
+				case "/v2/demo/blobs/uploads/two":
+					secondHopHits.Add(1)
+					t.Errorf("unexpected internal follow-up request: %s %s with %d bytes", r.Method, r.URL.Path, len(b))
+					w.WriteHeader(http.StatusAccepted)
+				default:
+					http.NotFound(w, r)
+				}
+			}))
+			defer reg.Close()
+
+			SetRegistryMap(map[string]string{"default": reg.URL})
+
+			gin.SetMode(gin.TestMode)
+			router := gin.New()
+			router.Any("/v2/*path", forward)
+
+			w := httptest.NewRecorder()
+			req := httptest.NewRequestWithContext(t.Context(), tc.method, "/v2/demo/blobs/uploads/one", strings.NewReader(payload))
+			router.ServeHTTP(w, req)
+
+			if w.Code != tc.statusCode {
+				t.Errorf("status = %d, want %d", w.Code, tc.statusCode)
+			}
+			if got := w.Header().Get("Location"); got != wantLocation {
+				t.Errorf("Location = %q, want %q", got, wantLocation)
+			}
+			if got := w.Body.String(); got != redirectRespBody {
+				t.Errorf("response body = %q, want %q", got, redirectRespBody)
+			}
+			if got := firstHopHits.Load(); got != 1 {
+				t.Errorf("first hop hits = %d, want 1", got)
+			}
+			if got := secondHopHits.Load(); got != 0 {
+				t.Errorf("second hop hits = %d, want 0", got)
+			}
+		})
+	}
+}
+
+func TestForward_CrossOrigin307WithStreamingBodyReturnsRedirect(t *testing.T) {
+	origDir := CacheDir
+	origSuffix := DomainSuffix
+	origMap := GetRegistryMap()
+	t.Cleanup(func() {
+		CacheDir = origDir
+		DomainSuffix = origSuffix
+		SetRegistryMap(origMap)
+	})
+
+	CacheDir = ""
+	DomainSuffix = ""
+
+	const payload = "sample layer"
+	const redirectRespBody = "redirected to upload target"
+
+	var targetHits atomic.Int32
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		targetHits.Add(1)
+		t.Errorf("unexpected cross-origin follow-up for non-replayable body: %s %s", r.Method, r.URL.Path)
+		w.WriteHeader(http.StatusAccepted)
+	}))
+	defer target.Close()
+
+	wantLocation := target.URL + "/uploads/two"
+	reg := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		b, err := io.ReadAll(r.Body)
+		if err != nil {
+			t.Errorf("read upstream body: %v", err)
+		}
+		if string(b) != payload {
+			t.Errorf("first hop body = %q, want %q", string(b), payload)
+		}
+		w.Header().Set("Location", wantLocation)
+		w.WriteHeader(http.StatusTemporaryRedirect)
+		_, _ = io.WriteString(w, redirectRespBody)
+	}))
+	defer reg.Close()
+
+	SetRegistryMap(map[string]string{"default": reg.URL})
+
+	gin.SetMode(gin.TestMode)
+	router := gin.New()
+	router.Any("/v2/*path", forward)
+
+	w := httptest.NewRecorder()
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodPatch, "/v2/demo/blobs/uploads/one", strings.NewReader(payload))
+	router.ServeHTTP(w, req)
+
+	if w.Code != http.StatusTemporaryRedirect {
+		t.Errorf("status = %d, want %d", w.Code, http.StatusTemporaryRedirect)
+	}
+	if got := w.Header().Get("Location"); got != wantLocation {
+		t.Errorf("Location = %q, want %q", got, wantLocation)
+	}
+	if got := w.Body.String(); got != redirectRespBody {
+		t.Errorf("response body = %q, want %q", got, redirectRespBody)
+	}
+	if got := targetHits.Load(); got != 0 {
+		t.Errorf("cross-origin target hits = %d, want 0", got)
+	}
+}
+
+func TestForward_SameOriginRedirectHeadWithoutBodyStillFollowed(t *testing.T) {
+	origDir := CacheDir
+	origSuffix := DomainSuffix
+	origMap := GetRegistryMap()
+	t.Cleanup(func() {
+		CacheDir = origDir
+		DomainSuffix = origSuffix
+		SetRegistryMap(origMap)
+	})
+
+	CacheDir = t.TempDir()
+	DomainSuffix = ""
+
+	var gotSecondMethod string
+	var gotSecondAuth string
+	reg := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v2/demo/blobs/sha256:headtest" && r.URL.Query().Get("hop") != "2" {
+			http.Redirect(w, r, "http://"+r.Host+"/v2/demo/blobs/sha256:headtest?hop=2", http.StatusTemporaryRedirect)
+			return
+		}
+		gotSecondMethod = r.Method
+		gotSecondAuth = r.Header.Get("Authorization")
+		w.Header().Set("Docker-Content-Digest", "sha256:headtest")
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer reg.Close()
+
+	SetRegistryMap(map[string]string{"default": reg.URL})
+
+	gin.SetMode(gin.TestMode)
+	router := gin.New()
+	router.Any("/v2/*path", forward)
+
+	w := httptest.NewRecorder()
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodHead, "/v2/demo/blobs/sha256:headtest", nil)
+	req.Header.Set("Authorization", "Bearer head-token")
+	router.ServeHTTP(w, req)
+
+	if w.Code != http.StatusOK {
+		t.Fatalf("HEAD same-origin redirect status = %d, want 200", w.Code)
+	}
+	if gotSecondMethod != http.MethodHead {
+		t.Errorf("second hop method = %q, want HEAD", gotSecondMethod)
+	}
+	if gotSecondAuth != "Bearer head-token" {
+		t.Errorf("second hop Authorization = %q, want Bearer head-token", gotSecondAuth)
+	}
+	if got := w.Header().Get("Docker-Content-Digest"); got != "sha256:headtest" {
+		t.Errorf("Docker-Content-Digest = %q, want sha256:headtest", got)
+	}
+}
