@@ -50,6 +50,7 @@ type StatsCollector struct {
 	bytesReceived int64    // 从上游仓库接收的流量
 	activeConns   int64    // 当前活跃连接数
 	statsDir      string
+	live          *LiveTracker // 可选：绑定实时采集器后，GetStats 会叠加在途下载字节
 }
 
 // statsFileName 统计文件名
@@ -65,6 +66,11 @@ func NewStatsCollector() *StatsCollector {
 // SetStatsDir 设置统计持久化目录
 func (sc *StatsCollector) SetStatsDir(dir string) {
 	sc.statsDir = dir
+}
+
+// SetLiveTracker 绑定实时采集器，使 GetStats 在请求进行期间也能反映在途流量。
+func (sc *StatsCollector) SetLiveTracker(lt *LiveTracker) {
+	sc.live = lt
 }
 
 // LoadFromFile 从文件加载统计数据
@@ -478,7 +484,12 @@ func (sc *StatsCollector) GetBytesRate() int64 {
 func (sc *StatsCollector) GetStats() map[string]any {
 	uptime := time.Since(sc.startTime)
 
-	// 收集 clients
+	var pending livePendingStats
+	if sc.live != nil {
+		pending = sc.live.pendingStats()
+	}
+
+	// 收集 clients（叠加在途任务）
 	clients := make(map[string]ClientStats)
 	sc.clients.Range(func(key, value any) bool {
 		s := value.(*ClientStats)
@@ -488,6 +499,12 @@ func (sc *StatsCollector) GetStats() map[string]any {
 		}
 		return true
 	})
+	for k, p := range pending.clients {
+		cur := clients[k]
+		cur.Requests += p.Requests
+		cur.Bytes += p.Bytes
+		clients[k] = cur
+	}
 
 	// 收集 upstreams
 	upstreams := make(map[string]int64)
@@ -496,35 +513,51 @@ func (sc *StatsCollector) GetStats() map[string]any {
 		return true
 	})
 
-	// 收集 images
+	// 收集 images（叠加在途任务）
 	images := make(map[string]int64)
 	sc.images.Range(func(key, value any) bool {
 		images[key.(string)] = atomic.LoadInt64(value.(*int64))
 		return true
 	})
+	for k, count := range pending.images {
+		images[k] += count
+	}
 
-	// 收集 clientIPs（探测流量不展示，原始计数保留）
-	clientIPs := make(map[string]ClientStats)
+	// 收集 clientIPs（叠加在途任务；无活跃请求的探测流量不展示，原始计数保留）
+	mergedIPs := make(map[string]ClientStats)
 	sc.clientIPs.Range(func(key, value any) bool {
 		s := value.(*ClientStats)
-		requests := atomic.LoadInt64(&s.Requests)
-		bytes := atomic.LoadInt64(&s.Bytes)
-		successes := atomic.LoadInt64(&s.Successes)
-		if isProbeClient(requests, bytes, successes) {
-			return true
-		}
-		clientIPs[key.(string)] = ClientStats{
-			Requests:  requests,
-			Bytes:     bytes,
-			Successes: successes,
+		mergedIPs[key.(string)] = ClientStats{
+			Requests:  atomic.LoadInt64(&s.Requests),
+			Bytes:     atomic.LoadInt64(&s.Bytes),
+			Successes: atomic.LoadInt64(&s.Successes),
 		}
 		return true
 	})
+	for k, p := range pending.clientIPs {
+		cur := mergedIPs[k]
+		cur.Requests += p.Requests
+		cur.Bytes += p.Bytes
+		cur.Successes += p.Successes
+		mergedIPs[k] = cur
+	}
 
-	txRate, rxRate := liveRate.rates()
+	clientIPs := make(map[string]ClientStats, len(mergedIPs))
+	for ip, s := range mergedIPs {
+		if !pending.activeIPs[ip] && isProbeClient(s.Requests, s.Bytes, s.Successes) {
+			continue
+		}
+		clientIPs[ip] = s
+	}
+
+	rateSource := liveRate
+	if sc.live != nil {
+		rateSource = sc.live.rate
+	}
+	txRate, rxRate := rateSource.rates()
 
 	return map[string]any{
-		"totalRequests": atomic.LoadInt64(&sc.totalRequests),
+		"totalRequests": atomic.LoadInt64(&sc.totalRequests) + pending.activeRequests,
 		"cacheHits":     atomic.LoadInt64(&sc.cacheHits),
 		"cacheMisses":   atomic.LoadInt64(&sc.cacheMisses),
 		"uptime":        uptime.Seconds(),
@@ -532,11 +565,11 @@ func (sc *StatsCollector) GetStats() map[string]any {
 		"upstreams":     upstreams,
 		"images":        images,
 		"clientIPs":     clientIPs,
-		"bytesSent":     atomic.LoadInt64(&sc.bytesSent),
-		"bytesReceived": atomic.LoadInt64(&sc.bytesReceived),
+		"bytesSent":     atomic.LoadInt64(&sc.bytesSent) + pending.bytesSent,
+		"bytesReceived": atomic.LoadInt64(&sc.bytesReceived) + pending.bytesReceived,
 		"activeConns":   atomic.LoadInt64(&sc.activeConns),
 		"bytesRate":     txRate,
 		"bytesRateRx":   rxRate,
-		"rateWindow":    liveRate.windowSeconds(),
+		"rateWindow":    rateSource.windowSeconds(),
 	}
 }

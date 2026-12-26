@@ -102,9 +102,13 @@ func (rt *redirectTransport) RoundTrip(req *http.Request) (*http.Response, error
 		if err != nil {
 			return resp, nil // 返回原始响应，让客户端处理
 		}
+		resolvedURL := currentReq.URL.ResolveReference(redirectURL)
+		if resolvedURL.Scheme != "http" && resolvedURL.Scheme != "https" {
+			return resp, nil
+		}
 
-		// 如果重定向到相同的域名，返回响应让客户端处理
-		if redirectURL.Host == currentReq.URL.Host {
+		// 指向完全相同的 URL 时停止跟随，避免死循环
+		if resolvedURL.String() == currentReq.URL.String() {
 			return resp, nil
 		}
 
@@ -115,7 +119,7 @@ func (rt *redirectTransport) RoundTrip(req *http.Request) (*http.Response, error
 			return resp, nil
 		}
 
-		debugLog("following redirect", "count", redirectCount, "from", currentReq.URL.Host, "to", redirectURL.Host)
+		debugLog("following redirect", "count", redirectCount, "from", currentReq.URL.Host, "to", resolvedURL.Host)
 
 		// 关闭原始响应体
 		resp.Body.Close()
@@ -130,25 +134,30 @@ func (rt *redirectTransport) RoundTrip(req *http.Request) (*http.Response, error
 				body = bodyCopy
 			}
 		}
-		redirectReq, err := http.NewRequest(currentReq.Method, location, body)
+		redirectReq, err := http.NewRequestWithContext(currentReq.Context(), currentReq.Method, resolvedURL.String(), body)
 		if err != nil {
 			slog.Error("failed to create redirect request", "error", err)
 			return resp, nil // 返回原始响应
 		}
 
+		sameOrigin := resolvedURL.Scheme == currentReq.URL.Scheme && strings.EqualFold(resolvedURL.Host, currentReq.URL.Host)
 		// 复制原始请求的头部（除了 Host）
-		// 注意：不要复制 Authorization，因为 presigned URL 已经包含了签名，
-		// 额外的 header 会导致签名验证失败（如 Cloudflare R2 等）
+		// 注意：跨域重定向不要复制 Authorization，因为 presigned URL 已经包含了签名，
+		// 额外的 header 会导致签名验证失败（如 Cloudflare R2 等）；同源重定向则保留。
 		for k, v := range currentReq.Header {
 			// 跳过一些不应该复制的头部
 			lowerKey := strings.ToLower(k)
-			if lowerKey != "host" && lowerKey != "connection" && lowerKey != "authorization" {
-				redirectReq.Header[k] = v
+			if lowerKey == "host" || lowerKey == "connection" {
+				continue
 			}
+			if lowerKey == "authorization" && !sameOrigin {
+				continue
+			}
+			redirectReq.Header[k] = v
 		}
 
 		// 设置 Host header
-		redirectReq.Host = redirectURL.Host
+		redirectReq.Host = resolvedURL.Host
 
 		// 继续处理下一次重定向
 		currentReq = redirectReq
@@ -226,8 +235,9 @@ func forward(c *gin.Context) {
 			req.URL.Host = defaultURL.Host
 			req.Host = defaultURL.Host
 
-			// 记录上游主机（用于统计）
+			// 记录上游主机（用于统计与实时任务展示）
 			c.Set("upstreamHost", defaultURL.Host)
+			metricNoteUpstream(c, defaultURL.Host)
 
 			// 检查是否为IP地址
 			host := c.Request.Host
@@ -249,6 +259,7 @@ func forward(c *gin.Context) {
 						req.URL.Host = u.Host
 						req.Host = u.Host
 						c.Set("upstreamHost", u.Host)
+						metricNoteUpstream(c, u.Host)
 					}
 				}
 			}
@@ -344,7 +355,7 @@ func forward(c *gin.Context) {
 
 			// 写入缓存（同步读取响应体，异步写入文件）
 			if CacheDir != "" {
-				writeToCache(resp)
+				writeToCache(resp, c.Request.URL.Path)
 			}
 
 			// 实时统计下行流量：包装在最外层，统计的是真正从上游读到的字节

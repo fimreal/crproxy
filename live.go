@@ -4,6 +4,7 @@
 package main
 
 import (
+	"fmt"
 	"io"
 	"net/http"
 	"net/url"
@@ -89,29 +90,36 @@ func (m *rateMeter) rates() (tx float64, rx float64) {
 	m.advance(now)
 
 	var sumTx, sumRx int64
-	var oldest time.Time
+	var oldestTx, oldestRx time.Time
 	for _, b := range m.buckets {
-		if b.tx == 0 && b.rx == 0 {
-			continue
+		if b.tx > 0 {
+			sumTx += b.tx
+			if oldestTx.IsZero() || b.start.Before(oldestTx) {
+				oldestTx = b.start
+			}
 		}
-		sumTx += b.tx
-		sumRx += b.rx
-		if oldest.IsZero() || b.start.Before(oldest) {
-			oldest = b.start
+		if b.rx > 0 {
+			sumRx += b.rx
+			if oldestRx.IsZero() || b.start.Before(oldestRx) {
+				oldestRx = b.start
+			}
 		}
-	}
-	if oldest.IsZero() {
-		return 0, 0
 	}
 
-	span := now.Sub(oldest).Seconds()
-	if span < m.step.Seconds() {
-		span = m.step.Seconds()
+	calcRate := func(sum int64, oldest time.Time) float64 {
+		if sum == 0 || oldest.IsZero() {
+			return 0
+		}
+		span := now.Sub(oldest).Seconds()
+		if span < m.step.Seconds() {
+			span = m.step.Seconds()
+		}
+		if span > m.window.Seconds() {
+			span = m.window.Seconds()
+		}
+		return float64(sum) / span
 	}
-	if span > m.window.Seconds() {
-		span = m.window.Seconds()
-	}
-	return float64(sumTx) / span, float64(sumRx) / span
+	return calcRate(sumTx, oldestTx), calcRate(sumRx, oldestRx)
 }
 
 func (m *rateMeter) windowSeconds() float64 {
@@ -151,10 +159,13 @@ type liveTask struct {
 	Kind       string
 	Reference  string
 	StartAt    time.Time
-	// aggClient/aggIP 分别表示该任务是否成功登记进对应的聚合表。
-	// 两张表必须独立记录：任一张表满员都不能影响另一张的结算。
+	// aggClient/aggIP/aggImage 分别表示该任务是否成功登记进对应的聚合表。
+	// 各张表必须独立记录：任一张表满员都不能影响另一张的结算。
 	aggClient bool
 	aggIP     bool
+	aggImage  bool
+
+	tracker *LiveTracker
 
 	mu       sync.Mutex
 	upstream string
@@ -173,16 +184,32 @@ type liveTask struct {
 }
 
 func (t *liveTask) addSent(n int64) {
+	if n <= 0 {
+		return
+	}
 	t.sent.Add(n)
 	t.lastMove.Store(time.Now().UnixNano())
+	if t.tracker != nil {
+		t.tracker.rate.add(n, 0)
+		// 会话总量也实时累加，否则大文件传输期间会出现「速率很高、总量为 0」
+		t.tracker.totalSent.Add(n)
+		return
+	}
 	liveRate.add(n, 0)
-	// 会话总量也实时累加，否则大文件传输期间会出现「速率很高、总量为 0」
 	live.totalSent.Add(n)
 }
 
 func (t *liveTask) addRecv(n int64) {
+	if n <= 0 {
+		return
+	}
 	t.recv.Add(n)
 	t.lastMove.Store(time.Now().UnixNano())
+	if t.tracker != nil {
+		t.tracker.rate.add(0, n)
+		t.tracker.totalRecv.Add(n)
+		return
+	}
 	liveRate.add(0, n)
 	live.totalRecv.Add(n)
 }
@@ -354,12 +381,14 @@ type liveAggView struct {
 type LiveTracker struct {
 	mu      sync.RWMutex
 	startAt time.Time
+	rate    *rateMeter
 	active  map[string]*liveTask
 	history []*liveTask
 	clients map[string]*liveAgg
 	ips     map[string]*liveAgg
 	images  map[string]*liveAgg
 
+	nextSeq       atomic.Uint64
 	totalRequests atomic.Int64
 	totalSent     atomic.Int64
 	totalRecv     atomic.Int64
@@ -369,12 +398,13 @@ type LiveTracker struct {
 
 var (
 	live     = newLiveTracker()
-	liveRate = newRateMeter(liveBucketCount, liveBucketWidth)
+	liveRate = live.rate
 )
 
 func newLiveTracker() *LiveTracker {
 	return &LiveTracker{
 		startAt: time.Now(),
+		rate:    newRateMeter(liveBucketCount, liveBucketWidth),
 		active:  make(map[string]*liveTask),
 		clients: make(map[string]*liveAgg),
 		ips:     make(map[string]*liveAgg),
@@ -412,18 +442,23 @@ func (lt *LiveTracker) Begin(c *gin.Context) *liveTask {
 		Kind:       kind,
 		Reference:  reference,
 		StartAt:    now,
+		tracker:    lt,
 	}
 	// 起点算作一次"流动"，否则请求刚进来、上游还没响应时会被误判成假死
 	t.lastMove.Store(now.UnixNano())
 
 	lt.mu.Lock()
+	// 防御客户端或反代传入重复的 X-Request-ID 导致并发层下载互相覆盖
+	if _, exists := lt.active[t.ID]; exists {
+		t.ID = fmt.Sprintf("%s-%d", t.ID, lt.nextSeq.Add(1))
+	}
 	lt.active[t.ID] = t
-	// 两张聚合表必须分别登记：若写成 A && B，IP 表达到上限时会短路掉
+	// 各张聚合表必须分别登记：若写成 A && B，IP 表达到上限时会短路掉
 	// 客户端表的结算，导致 clients 表的 Active 只增不减。
 	t.aggClient = lt.aggBeginLocked(lt.clients, t.ClientType, t.ClientType)
-	t.aggIP = lt.aggBeginLocked(lt.ips, t.ClientIP, t.ClientType)
+	t.aggIP = lt.aggBeginWithPolicyLocked(lt.ips, t.ClientIP, t.ClientType, true)
 	if image != "" {
-		lt.aggBeginLocked(lt.images, image, "")
+		t.aggImage = lt.aggBeginLocked(lt.images, image, "")
 	}
 	lt.mu.Unlock()
 
@@ -484,7 +519,7 @@ func (lt *LiveTracker) Finish(c *gin.Context, status int) *liveTask {
 			}
 		}
 	}
-	if t.Image != "" {
+	if t.aggImage {
 		lt.aggEndLocked(lt.images, t.Image, sent)
 	}
 	lt.mu.Unlock()
@@ -494,14 +529,25 @@ func (lt *LiveTracker) Finish(c *gin.Context, status int) *liveTask {
 
 // aggBeginLocked 登记一次聚合请求。返回 false 表示该表已满、本次不参与聚合。
 func (lt *LiveTracker) aggBeginLocked(m map[string]*liveAgg, key, kind string) bool {
+	return lt.aggBeginWithPolicyLocked(m, key, kind, false)
+}
+
+func (lt *LiveTracker) aggBeginWithPolicyLocked(m map[string]*liveAgg, key, kind string, evictProbes bool) bool {
 	if key == "" {
 		return false
 	}
 	a, ok := m[key]
 	if !ok {
 		if len(m) >= liveMapLimit {
-			// 表满：先淘汰长期空闲的条目；腾不出位置才放弃本次登记
+			// 表满：先淘汰长期空闲的条目；IP 表再优先清理空闲探测条目，
+			// 最后按最久未活跃淘汰一条空闲条目，绝不淘汰 Active > 0 的在途条目。
 			evictIdleAggLocked(m, time.Now())
+			if len(m) >= liveMapLimit && evictProbes {
+				evictIdleProbesLocked(m)
+			}
+			if len(m) >= liveMapLimit {
+				evictOldestIdleAggLocked(m)
+			}
 			if len(m) >= liveMapLimit {
 				return false
 			}
@@ -514,6 +560,33 @@ func (lt *LiveTracker) aggBeginLocked(m map[string]*liveAgg, key, kind string) b
 	a.Active++
 	a.LastSeen = time.Now()
 	return true
+}
+
+// evictIdleProbesLocked 清理当前无活跃请求的探测 IP 条目，防止扫描流量占满表后挤掉真实下载客户端。
+func evictIdleProbesLocked(m map[string]*liveAgg) {
+	for k, a := range m {
+		if a.Active == 0 && isProbeClient(a.Requests, a.Bytes, a.Successes) {
+			delete(m, k)
+		}
+	}
+}
+
+// evictOldestIdleAggLocked 淘汰最久未活跃且当前无在途请求的单个条目。
+func evictOldestIdleAggLocked(m map[string]*liveAgg) {
+	var oldestKey string
+	var oldestTime time.Time
+	for k, a := range m {
+		if a.Active != 0 {
+			continue
+		}
+		if oldestKey == "" || a.LastSeen.Before(oldestTime) {
+			oldestKey = k
+			oldestTime = a.LastSeen
+		}
+	}
+	if oldestKey != "" {
+		delete(m, oldestKey)
+	}
 }
 
 // evictIdleAggLocked 淘汰「当前无活跃请求」且空闲超过 liveAggTTL 的条目。
@@ -580,7 +653,7 @@ type liveSnapshot struct {
 
 // Snapshot 输出当前实时状态。
 func (lt *LiveTracker) Snapshot() liveSnapshot {
-	tx, rx := liveRate.rates()
+	tx, rx := lt.rate.rates()
 	lt.sweepIdleAgg()
 
 	lt.mu.RLock()
@@ -599,7 +672,7 @@ func (lt *LiveTracker) Snapshot() liveSnapshot {
 		if t.aggIP {
 			pendingIPs[t.ClientIP] += sent
 		}
-		if t.Image != "" {
+		if t.aggImage {
 			pendingImages[t.Image] += sent
 		}
 	}
@@ -622,7 +695,7 @@ func (lt *LiveTracker) Snapshot() liveSnapshot {
 		Rate: liveRateView{
 			TX:        tx,
 			RX:        rx,
-			WindowSec: liveRate.windowSeconds(),
+			WindowSec: lt.rate.windowSeconds(),
 		},
 		Totals: liveTotalsView{
 			TX:          lt.totalSent.Load(),
@@ -667,13 +740,81 @@ func (lt *LiveTracker) ActiveDownloads() int {
 	return n
 }
 
+// livePendingStats 汇总仍在途中的代理请求流量，供 /admin/api/stats 叠加展示。
+type livePendingStats struct {
+	activeRequests int64
+	bytesSent      int64
+	bytesReceived  int64
+	clients        map[string]ClientStats
+	clientIPs      map[string]ClientStats
+	activeIPs      map[string]bool
+	images         map[string]int64
+}
+
+func (lt *LiveTracker) pendingStats() livePendingStats {
+	lt.mu.RLock()
+	defer lt.mu.RUnlock()
+
+	out := livePendingStats{
+		activeRequests: int64(len(lt.active)),
+		clients:        make(map[string]ClientStats),
+		clientIPs:      make(map[string]ClientStats),
+		activeIPs:      make(map[string]bool),
+		images:         make(map[string]int64),
+	}
+	for _, t := range lt.active {
+		t.mu.Lock()
+		status, cache := t.status, t.cache
+		t.mu.Unlock()
+
+		sent := t.sent.Load()
+		recv := t.recv.Load()
+		okStatus := status == 0 || (status >= 200 && status < 400)
+
+		if t.ClientType != "" {
+			cs := out.clients[t.ClientType]
+			cs.Requests++
+			if okStatus {
+				cs.Bytes += sent
+			}
+			out.clients[t.ClientType] = cs
+		}
+		if t.ClientIP != "" {
+			out.activeIPs[t.ClientIP] = true
+			cs := out.clientIPs[t.ClientIP]
+			cs.Requests++
+			if status >= 200 && status < 400 {
+				cs.Successes++
+			}
+			if okStatus {
+				cs.Bytes += sent
+			}
+			out.clientIPs[t.ClientIP] = cs
+		}
+		if t.Image != "" && t.Kind != "token" {
+			out.images[t.Image]++
+		}
+		if okStatus {
+			if sent > 0 {
+				out.bytesSent += sent
+			}
+			if recv > 0 {
+				out.bytesReceived += recv
+			} else if cache != "HIT" && sent > 0 {
+				out.bytesReceived += sent
+			}
+		}
+	}
+	return out
+}
+
 // collectAgg 汇总聚合表，并把在途任务的字节数合并进来。
-// hideProbes 为 true 时跳过探测流量条目（判定见 isProbeClient），原始聚合保留。
+// hideProbes 为 true 时跳过无活跃请求的探测流量条目（判定见 isProbeClient），原始聚合保留。
 func collectAgg(m map[string]*liveAgg, pending map[string]int64, limit int, hideProbes bool) []liveAggView {
 	out := make([]liveAggView, 0, len(m))
 	for k, a := range m {
 		bytes := a.Bytes + pending[k]
-		if hideProbes && isProbeClient(a.Requests, bytes, a.Successes) {
+		if hideProbes && a.Active == 0 && isProbeClient(a.Requests, bytes, a.Successes) {
 			continue
 		}
 		out = append(out, liveAggView{
@@ -708,7 +849,29 @@ type liveWriter struct {
 	task *liveTask
 }
 
+func (w *liveWriter) noteHeaders() {
+	if status := w.ResponseWriter.Status(); status > 0 {
+		w.task.setStatus(status)
+	}
+	if s := w.ResponseWriter.Header().Get("X-Cache"); s != "" {
+		w.task.setCache(s)
+	}
+}
+
+func (w *liveWriter) WriteHeader(code int) {
+	w.ResponseWriter.WriteHeader(code)
+	w.noteHeaders()
+}
+
+func (w *liveWriter) WriteHeaderNow() {
+	w.ResponseWriter.WriteHeaderNow()
+	w.noteHeaders()
+}
+
 func (w *liveWriter) Write(p []byte) (int, error) {
+	if !w.ResponseWriter.Written() {
+		w.noteHeaders()
+	}
 	n, err := w.ResponseWriter.Write(p)
 	if n > 0 {
 		w.task.addSent(int64(n))
@@ -717,6 +880,9 @@ func (w *liveWriter) Write(p []byte) (int, error) {
 }
 
 func (w *liveWriter) WriteString(s string) (int, error) {
+	if !w.ResponseWriter.Written() {
+		w.noteHeaders()
+	}
 	n, err := w.ResponseWriter.WriteString(s)
 	if n > 0 {
 		w.task.addSent(int64(n))
@@ -742,11 +908,18 @@ func init() {
 	metricAttachWriter = attachLiveWriter
 	metricWrapUpstream = wrapLiveUpstream
 	metricNoteTotal = noteLiveTotal
+	metricNoteUpstream = noteLiveUpstream
 }
 
 func noteLiveTotal(c *gin.Context, total int64) {
 	if t := liveTaskOf(c); t != nil {
 		t.setTotal(total)
+	}
+}
+
+func noteLiveUpstream(c *gin.Context, upstream string) {
+	if t := liveTaskOf(c); t != nil {
+		t.setUpstream(upstream)
 	}
 }
 

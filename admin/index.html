@@ -2343,6 +2343,11 @@
                 if (document.hidden) return;
                 if (activeTab === 'stats') loadStats();
             }, 5000);
+            document.addEventListener('visibilitychange', () => {
+                if (document.hidden) return;
+                if (activeTab === 'live') loadLive();
+                else if (activeTab === 'stats') loadStats();
+            });
         }
 
         // 退出登录
@@ -2856,13 +2861,20 @@
             const yOf = v => padTop + plotH - (Math.min(v, maxVal) / maxVal) * plotH;
 
             series.forEach(({ key, color }) => {
+                const lastX = samples.length === 1 ? plotW : xOf(samples.length - 1);
                 ctx.beginPath();
-                samples.forEach((s, i) => {
-                    const x = xOf(i);
-                    const y = yOf(s[key] || 0);
-                    if (i === 0) ctx.moveTo(x, y);
-                    else ctx.lineTo(x, y);
-                });
+                if (samples.length === 1) {
+                    const y = yOf(samples[0][key] || 0);
+                    ctx.moveTo(0, y);
+                    ctx.lineTo(plotW, y);
+                } else {
+                    samples.forEach((s, i) => {
+                        const x = xOf(i);
+                        const y = yOf(s[key] || 0);
+                        if (i === 0) ctx.moveTo(x, y);
+                        else ctx.lineTo(x, y);
+                    });
+                }
                 ctx.strokeStyle = color;
                 ctx.lineWidth = 1.6;
                 ctx.lineJoin = 'round';
@@ -2870,8 +2882,8 @@
                 ctx.stroke();
 
                 // 面积填充
-                ctx.lineTo(xOf(samples.length - 1), padTop + plotH);
-                ctx.lineTo(xOf(0), padTop + plotH);
+                ctx.lineTo(lastX, padTop + plotH);
+                ctx.lineTo(0, padTop + plotH);
                 ctx.closePath();
                 ctx.globalAlpha = 0.12;
                 ctx.fillStyle = color;
@@ -2947,10 +2959,14 @@
             liveFetching = true;
             try {
                 const response = await fetch('/admin/api/live', {
+                    cache: 'no-store',
                     headers: {'Authorization': `Bearer ${token}`}
                 });
                 if (response.status === 401) {
                     logout();
+                    return;
+                }
+                if (!response.ok) {
                     return;
                 }
                 renderLive(await response.json());
@@ -2969,11 +2985,15 @@
             try {
                 // 请求统计
                 const reqResponse = await fetch('/admin/api/stats', {
+                    cache: 'no-store',
                     headers: {'Authorization': `Bearer ${token}`}
                 });
 
                 if (reqResponse.status === 401) {
                     logout();
+                    return;
+                }
+                if (!reqResponse.ok) {
                     return;
                 }
 
@@ -2996,9 +3016,14 @@
 
                 // 缓存统计
                 const cacheResponse = await fetch('/admin/api/cache/stats', {
+                    cache: 'no-store',
                     headers: {'Authorization': `Bearer ${token}`}
                 });
-                const cacheStats = await cacheResponse.json();
+                if (cacheResponse.status === 401) {
+                    logout();
+                    return;
+                }
+                const cacheStats = cacheResponse.ok ? await cacheResponse.json() : {enabled: false};
 
                 // 服务状态：运行时间 + 请求总数 + 活跃连接 + 速率 + 流量
                 // formatBytes / formatRate 使用文件顶部的全局实现
@@ -3181,6 +3206,8 @@
                 }
             } catch (error) {
                 console.error(I18n.t('loadStatsFailed') + ':', error);
+            } finally {
+                statsFetching = false;
             }
         }
 
