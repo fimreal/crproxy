@@ -328,25 +328,18 @@ func (t *teeReadCloser) Close() error {
 }
 
 // writeToCache 准备流式缓存写入（在 ModifyResponse 中调用）
-// origPath 为客户端原始请求路径：部分上游（如 ghcr/gcr/quay）重定向到 CDN 后
-// resp.Request.URL.Path 不再包含 /blobs/sha256:，需要优先按原始路径识别 blob。
-func writeToCache(resp *http.Response, origPath string) {
+func writeToCache(resp *http.Response) {
 	// 只缓存 GET 请求且状态码为 200 的响应
 	if resp.Request.Method != "GET" || resp.StatusCode != http.StatusOK {
 		return
 	}
 
-	blobPathSource := origPath
-	if !isBlobRequest(blobPathSource) {
-		blobPathSource = resp.Request.URL.Path
-	}
-
 	// 只缓存 blobs
-	if !isBlobRequest(blobPathSource) {
+	if !isBlobRequest(resp.Request.URL.Path) {
 		return
 	}
 
-	algorithm, digest := extractDigestFromPath(blobPathSource)
+	algorithm, digest := extractDigestFromPath(resp.Request.URL.Path)
 	if digest == "" {
 		return
 	}

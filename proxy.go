@@ -355,7 +355,7 @@ func forward(c *gin.Context) {
 
 			// 写入缓存（同步读取响应体，异步写入文件）
 			if CacheDir != "" {
-				writeToCache(resp, c.Request.URL.Path)
+				writeToCache(resp)
 			}
 
 			// 实时统计下行流量：包装在最外层，统计的是真正从上游读到的字节
