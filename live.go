@@ -450,7 +450,14 @@ func (lt *LiveTracker) Begin(c *gin.Context) *liveTask {
 	lt.mu.Lock()
 	// 防御客户端或反代传入重复的 X-Request-ID 导致并发层下载互相覆盖
 	if _, exists := lt.active[t.ID]; exists {
-		t.ID = fmt.Sprintf("%s-%d", t.ID, lt.nextSeq.Add(1))
+		baseID := t.ID
+		for {
+			candidate := fmt.Sprintf("%s-%d", baseID, lt.nextSeq.Add(1))
+			if _, taken := lt.active[candidate]; !taken {
+				t.ID = candidate
+				break
+			}
+		}
 	}
 	lt.active[t.ID] = t
 	// 各张聚合表必须分别登记：若写成 A && B，IP 表达到上限时会短路掉

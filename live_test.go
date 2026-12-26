@@ -464,6 +464,93 @@ func TestLiveDuplicateRequestIDDoesNotOverwriteActiveTask(t *testing.T) {
 	}
 }
 
+// 回归：当活跃任务中已同时存在 "x" 与 "x-1" 时，再登记 "x" 不能因候选 "x-1" 已被占用而覆盖已有任务，
+// 三个任务必须持有互不冲突的 ID 并各自独立 Finish，聚合统计与历史记录保持准确。
+func TestLiveDuplicateRequestIDSkipsTakenSuffixCandidate(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	lt := newLiveTracker()
+
+	c1 := newTestContext("GET", "/v2/library/alpine/blobs/sha256:1111", "docker/26.0.0")
+	c1.Request.RemoteAddr = "198.51.100.10:50001"
+	c1.Set("requestID", "x")
+
+	c2 := newTestContext("GET", "/v2/library/alpine/blobs/sha256:2222", "docker/26.0.0")
+	c2.Request.RemoteAddr = "198.51.100.10:50002"
+	c2.Set("requestID", "x-1")
+
+	c3 := newTestContext("GET", "/v2/library/alpine/blobs/sha256:3333", "docker/26.0.0")
+	c3.Request.RemoteAddr = "198.51.100.10:50003"
+	c3.Set("requestID", "x")
+
+	t1 := lt.Begin(c1)
+	t2 := lt.Begin(c2)
+	t3 := lt.Begin(c3)
+
+	if t1.ID != "x" || t2.ID != "x-1" {
+		t.Fatalf("前两个任务 ID 异常: t1=%q, t2=%q", t1.ID, t2.ID)
+	}
+	if t3.ID == t1.ID || t3.ID == t2.ID {
+		t.Fatalf("第三个任务 ID 与已有活跃任务碰撞: t1=%q, t2=%q, t3=%q", t1.ID, t2.ID, t3.ID)
+	}
+	if got := lt.Snapshot().Totals.Active; got != 3 {
+		t.Fatalf("活跃任务数 = %d, want 3", got)
+	}
+
+	t1.addSent(100)
+	t2.addSent(200)
+	t3.addSent(300)
+
+	// 先结束原先占着 "x-1" 的 t2，确认不会误删 t3
+	if got := lt.Finish(c2, 200); got != t2 {
+		t.Fatalf("Finish(c2) 返回异常: got=%v, want=%v", got, t2)
+	}
+	snap := lt.Snapshot()
+	if snap.Totals.Active != 2 {
+		t.Fatalf("结束 t2 后活跃任务数 = %d, want 2", snap.Totals.Active)
+	}
+	activeIDs := make(map[string]bool, len(snap.ActiveTasks))
+	for _, a := range snap.ActiveTasks {
+		activeIDs[a.ID] = true
+	}
+	if !activeIDs[t1.ID] || !activeIDs[t3.ID] || activeIDs[t2.ID] {
+		t.Fatalf("结束 t2 后活跃任务集合异常: %v", activeIDs)
+	}
+
+	// 再依次独立结束 t3 与 t1
+	if got := lt.Finish(c3, 200); got != t3 {
+		t.Fatalf("Finish(c3) 返回异常: got=%v, want=%v", got, t3)
+	}
+	if got := lt.Snapshot().Totals.Active; got != 1 {
+		t.Fatalf("结束 t3 后活跃任务数 = %d, want 1", got)
+	}
+	if got := lt.Finish(c1, 200); got != t1 {
+		t.Fatalf("Finish(c1) 返回异常: got=%v, want=%v", got, t1)
+	}
+
+	final := lt.Snapshot()
+	if final.Totals.Active != 0 {
+		t.Errorf("全部结束后活跃任务数 = %d, want 0", final.Totals.Active)
+	}
+	if len(final.RecentTasks) != 3 {
+		t.Errorf("历史任务数 = %d, want 3", len(final.RecentTasks))
+	}
+	if final.Totals.TX != 600 {
+		t.Errorf("总发送字节 = %d, want 600", final.Totals.TX)
+	}
+	if got := lt.clients["docker"].Active; got != 0 {
+		t.Errorf("clients.Active = %d, want 0", got)
+	}
+	if got := lt.clients["docker"].Bytes; got != 600 {
+		t.Errorf("clients.Bytes = %d, want 600", got)
+	}
+	if got := lt.ips["198.51.100.10"].Active; got != 0 {
+		t.Errorf("ips.Active = %d, want 0", got)
+	}
+	if got := lt.ips["198.51.100.10"].Bytes; got != 600 {
+		t.Errorf("ips.Bytes = %d, want 600", got)
+	}
+}
+
 // 速率表：TX 与 RX 分别计算有效跨度，较早的 RX 桶不能稀释刚刚发生的 TX 速率（如缓存命中）。
 func TestRateMeterSeparateTxRxSpans(t *testing.T) {
 	m := newRateMeter(8, 50*time.Millisecond) // 窗口 400ms
