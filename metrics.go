@@ -23,4 +23,7 @@ var (
 	// metricNoteTotal 记录响应体总长度。命中本地缓存时没有上游响应，
 	// 需要单独告知总长度，否则进度条无法计算。
 	metricNoteTotal = func(c *gin.Context, total int64) {}
+
+	// metricNoteUpstream 记录当前请求路由到的上游主机，使进行中的任务也能展示上游信息。
+	metricNoteUpstream = func(c *gin.Context, upstream string) {}
 )

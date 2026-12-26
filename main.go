@@ -207,6 +207,7 @@ func main() {
 
 	// 初始化统计收集器
 	statsCollector := NewStatsCollector()
+	statsCollector.SetLiveTracker(live)
 
 	// 加载持久化的统计数据
 	if StatsDir != "" {

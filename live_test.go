@@ -4,8 +4,12 @@
 package main
 
 import (
+	"encoding/json"
 	"fmt"
+	"io"
+	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -354,5 +358,440 @@ func TestActiveDownloadsIgnoresStaleTasks(t *testing.T) {
 
 	if got := lt.ActiveDownloads(); got != 1 {
 		t.Errorf("假死任务应被排除：在途下载 = %d, want 1", got)
+	}
+}
+
+// 在途真实客户端（Active > 0）即使尚未收到首个 2xx 响应、字节数 <= 1KB，也不应被探测过滤隐藏；
+// 而在途结束后如果仍是探测特征（Active == 0 且无成功响应），则照常隐藏。
+func TestLiveActiveClientNotHiddenByProbeFilter(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	lt := newLiveTracker()
+
+	c := newTestContext("GET", "/v2/library/alpine/blobs/sha256:1111", "docker/26.0.0")
+	c.Request.RemoteAddr = "198.51.100.77:50000"
+	lt.Begin(c)
+
+	snap := lt.Snapshot()
+	found := false
+	for _, row := range snap.ClientIPs {
+		if row.Key == "198.51.100.77" {
+			found = true
+			if row.Active != 1 {
+				t.Errorf("在途客户端 Active = %d, want 1", row.Active)
+			}
+		}
+	}
+	if !found {
+		t.Fatal("正在下载镜像的活跃客户端 IP 被探测过滤误隐藏")
+	}
+
+	// 若该请求最终是 404 且流量极小，结束后应被过滤掉
+	lt.Finish(c, 404)
+	snap = lt.Snapshot()
+	for _, row := range snap.ClientIPs {
+		if row.Key == "198.51.100.77" {
+			t.Errorf("已结束的探测 IP 不应继续出现在实时客户端列表: %+v", row)
+		}
+	}
+}
+
+// 回归：公网扫描产生大量短时探测 IP 填满 liveMapLimit（500）时，新来的真实下载客户端
+// 必须能淘汰空闲探测 IP 并正常登记进 lt.ips，不能因为表满而丢失流量展示。
+func TestLiveProbeFloodDoesNotEvictRealDownloadingClient(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	lt := newLiveTracker()
+
+	for i := 0; i < liveMapLimit; i++ {
+		c := newTestContext("GET", "/v2/", "curl/8.5.0")
+		c.Request.RemoteAddr = fmt.Sprintf("203.0.%d.%d:40000", i/250, i%250)
+		task := lt.Begin(c)
+		task.addSent(80)
+		lt.Finish(c, 401)
+	}
+	if len(lt.ips) != liveMapLimit {
+		t.Fatalf("准备失败：ips 表 = %d 条, want %d", len(lt.ips), liveMapLimit)
+	}
+
+	realCtx := newTestContext("GET", "/v2/library/nginx/blobs/sha256:2222", "docker/26.0.0")
+	realCtx.Request.RemoteAddr = "198.51.100.88:50001"
+	task := lt.Begin(realCtx)
+	if !task.aggIP {
+		t.Fatal("探测 IP 占满表时，真实下载客户端未能成功登记进 IP 聚合表")
+	}
+	task.addSent(64 * 1024)
+
+	snap := lt.Snapshot()
+	found := false
+	for _, row := range snap.ClientIPs {
+		if row.Key == "198.51.100.88" {
+			found = true
+			if row.Bytes != 64*1024 || row.Active != 1 {
+				t.Errorf("真实客户端实时统计异常: %+v", row)
+			}
+		}
+	}
+	if !found {
+		t.Fatal("真实下载客户端未出现在实时客户端列表")
+	}
+}
+
+// 并发请求携带相同 X-Request-ID 时，在途任务不能互相覆盖丢失。
+func TestLiveDuplicateRequestIDDoesNotOverwriteActiveTask(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	lt := newLiveTracker()
+
+	c1 := newTestContext("GET", "/v2/library/alpine/blobs/sha256:aaaa", "docker/26.0.0")
+	c1.Set("requestID", "dup-req-id")
+	c2 := newTestContext("GET", "/v2/library/alpine/blobs/sha256:bbbb", "docker/26.0.0")
+	c2.Set("requestID", "dup-req-id")
+
+	t1 := lt.Begin(c1)
+	t2 := lt.Begin(c2)
+	if t1.ID == t2.ID {
+		t.Fatalf("并发重复 requestID 应分配不同的任务 ID，均得到 %q", t1.ID)
+	}
+	if got := lt.Snapshot().Totals.Active; got != 2 {
+		t.Fatalf("活跃任务数 = %d, want 2", got)
+	}
+
+	lt.Finish(c1, 200)
+	if got := lt.Snapshot().Totals.Active; got != 1 {
+		t.Errorf("结束一个任务后剩余活跃任务数 = %d, want 1", got)
+	}
+	lt.Finish(c2, 200)
+	if got := lt.Snapshot().Totals.Active; got != 0 {
+		t.Errorf("全部结束后活跃任务数 = %d, want 0", got)
+	}
+}
+
+// 回归：当活跃任务中已同时存在 "x" 与 "x-1" 时，再登记 "x" 不能因候选 "x-1" 已被占用而覆盖已有任务，
+// 三个任务必须持有互不冲突的 ID 并各自独立 Finish，聚合统计与历史记录保持准确。
+func TestLiveDuplicateRequestIDSkipsTakenSuffixCandidate(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	lt := newLiveTracker()
+
+	c1 := newTestContext("GET", "/v2/library/alpine/blobs/sha256:1111", "docker/26.0.0")
+	c1.Request.RemoteAddr = "198.51.100.10:50001"
+	c1.Set("requestID", "x")
+
+	c2 := newTestContext("GET", "/v2/library/alpine/blobs/sha256:2222", "docker/26.0.0")
+	c2.Request.RemoteAddr = "198.51.100.10:50002"
+	c2.Set("requestID", "x-1")
+
+	c3 := newTestContext("GET", "/v2/library/alpine/blobs/sha256:3333", "docker/26.0.0")
+	c3.Request.RemoteAddr = "198.51.100.10:50003"
+	c3.Set("requestID", "x")
+
+	t1 := lt.Begin(c1)
+	t2 := lt.Begin(c2)
+	t3 := lt.Begin(c3)
+
+	if t1.ID != "x" || t2.ID != "x-1" {
+		t.Fatalf("前两个任务 ID 异常: t1=%q, t2=%q", t1.ID, t2.ID)
+	}
+	if t3.ID == t1.ID || t3.ID == t2.ID {
+		t.Fatalf("第三个任务 ID 与已有活跃任务碰撞: t1=%q, t2=%q, t3=%q", t1.ID, t2.ID, t3.ID)
+	}
+	if got := lt.Snapshot().Totals.Active; got != 3 {
+		t.Fatalf("活跃任务数 = %d, want 3", got)
+	}
+
+	t1.addSent(100)
+	t2.addSent(200)
+	t3.addSent(300)
+
+	// 先结束原先占着 "x-1" 的 t2，确认不会误删 t3
+	if got := lt.Finish(c2, 200); got != t2 {
+		t.Fatalf("Finish(c2) 返回异常: got=%v, want=%v", got, t2)
+	}
+	snap := lt.Snapshot()
+	if snap.Totals.Active != 2 {
+		t.Fatalf("结束 t2 后活跃任务数 = %d, want 2", snap.Totals.Active)
+	}
+	activeIDs := make(map[string]bool, len(snap.ActiveTasks))
+	for _, a := range snap.ActiveTasks {
+		activeIDs[a.ID] = true
+	}
+	if !activeIDs[t1.ID] || !activeIDs[t3.ID] || activeIDs[t2.ID] {
+		t.Fatalf("结束 t2 后活跃任务集合异常: %v", activeIDs)
+	}
+
+	// 再依次独立结束 t3 与 t1
+	if got := lt.Finish(c3, 200); got != t3 {
+		t.Fatalf("Finish(c3) 返回异常: got=%v, want=%v", got, t3)
+	}
+	if got := lt.Snapshot().Totals.Active; got != 1 {
+		t.Fatalf("结束 t3 后活跃任务数 = %d, want 1", got)
+	}
+	if got := lt.Finish(c1, 200); got != t1 {
+		t.Fatalf("Finish(c1) 返回异常: got=%v, want=%v", got, t1)
+	}
+
+	final := lt.Snapshot()
+	if final.Totals.Active != 0 {
+		t.Errorf("全部结束后活跃任务数 = %d, want 0", final.Totals.Active)
+	}
+	if len(final.RecentTasks) != 3 {
+		t.Errorf("历史任务数 = %d, want 3", len(final.RecentTasks))
+	}
+	if final.Totals.TX != 600 {
+		t.Errorf("总发送字节 = %d, want 600", final.Totals.TX)
+	}
+	if got := lt.clients["docker"].Active; got != 0 {
+		t.Errorf("clients.Active = %d, want 0", got)
+	}
+	if got := lt.clients["docker"].Bytes; got != 600 {
+		t.Errorf("clients.Bytes = %d, want 600", got)
+	}
+	if got := lt.ips["198.51.100.10"].Active; got != 0 {
+		t.Errorf("ips.Active = %d, want 0", got)
+	}
+	if got := lt.ips["198.51.100.10"].Bytes; got != 600 {
+		t.Errorf("ips.Bytes = %d, want 600", got)
+	}
+}
+
+// 速率表：TX 与 RX 分别计算有效跨度，较早的 RX 桶不能稀释刚刚发生的 TX 速率（如缓存命中）。
+func TestRateMeterSeparateTxRxSpans(t *testing.T) {
+	m := newRateMeter(8, 50*time.Millisecond) // 窗口 400ms
+	m.add(0, 1000)                            // 早期只有 RX
+	time.Sleep(220 * time.Millisecond)
+	m.add(10000, 0) // 刚刚写入 10KB TX（1 个 50ms 桶内）
+
+	tx, rx := m.rates()
+	// TX 跨度应接近 50ms（约 200KB/s），而不是被 220ms 前的 RX 拉低到 <50KB/s
+	if tx < 100000 {
+		t.Errorf("TX 速率被较早的 RX 桶稀释: tx=%v, want >= 100000", tx)
+	}
+	if rx <= 0 {
+		t.Errorf("RX 速率应为正: rx=%v", rx)
+	}
+}
+
+// 端到端验证：模拟真实 blob 流式下载（经过 307 重定向 -> forward -> liveWriter/liveReadCloser），
+// 在下载进行中查询 /admin/api/live 与 /admin/api/stats，均应及时返回在途流量与速率，
+// 下载结束后累计统计准确且无重复计账。
+func TestLiveAndStatsDuringInFlightBlobDownload(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	const (
+		chunk1Size = 64 * 1024
+		chunk2Size = 64 * 1024
+		totalSize  = chunk1Size + chunk2Size
+	)
+	chunk1Sent := make(chan struct{})
+	releaseChunk2 := make(chan struct{})
+
+	// 模拟上游 registry：blob 请求先 307 同域重定向，再分段流式返回数据
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasPrefix(r.URL.Path, "/v2/library/alpine/blobs/") {
+			http.Redirect(w, r, "/cdn/blob-data", http.StatusTemporaryRedirect)
+			return
+		}
+		if r.URL.Path == "/cdn/blob-data" {
+			w.Header().Set("Content-Type", "application/octet-stream")
+			w.Header().Set("Content-Length", fmt.Sprintf("%d", totalSize))
+			w.WriteHeader(http.StatusOK)
+			flusher, _ := w.(http.Flusher)
+
+			_, _ = w.Write(make([]byte, chunk1Size))
+			if flusher != nil {
+				flusher.Flush()
+			}
+			close(chunk1Sent)
+			<-releaseChunk2
+			_, _ = w.Write(make([]byte, chunk2Size))
+			if flusher != nil {
+				flusher.Flush()
+			}
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer upstream.Close()
+
+	// 隔离全局状态，测试结束恢复
+	origMap := GetRegistryMap()
+	origSuffix := DomainSuffix
+	origCacheDir := CacheDir
+	origLive := live
+	origLiveRate := liveRate
+	t.Cleanup(func() {
+		SetRegistryMap(origMap)
+		DomainSuffix = origSuffix
+		CacheDir = origCacheDir
+		live = origLive
+		liveRate = origLiveRate
+	})
+
+	DomainSuffix = ""
+	CacheDir = ""
+	SetRegistryMap(map[string]string{"default": upstream.URL})
+	live = newLiveTracker()
+	liveRate = live.rate
+
+	sc := NewStatsCollector()
+	sc.SetLiveTracker(live)
+	authMgr := NewAuthManager("test-secret")
+	token, err := authMgr.Login("test-secret")
+	if err != nil {
+		t.Fatalf("登录失败: %v", err)
+	}
+
+	r := gin.New()
+	r.Use(gin.Recovery())
+	r.Use(requestIDMiddleware())
+	r.Use(accessLogMiddleware(sc))
+	r.Any("/v2/*path", forward)
+	r.Any("/token/*path", forward)
+	setupAdminRoutes(r, authMgr, NewConfigManager(t.TempDir()+"/cfg.json"), sc)
+
+	proxySrv := httptest.NewServer(r)
+	defer proxySrv.Close()
+
+	// 启动并发 blob 下载，读完第一段后暂停等待检查监控接口
+	readChunk1 := make(chan struct{})
+	downloadDone := make(chan error, 1)
+	go func() {
+		req, err := http.NewRequest("GET", proxySrv.URL+"/v2/library/alpine/blobs/sha256:abcdef123456", nil)
+		if err != nil {
+			downloadDone <- err
+			return
+		}
+		req.Header.Set("User-Agent", "docker/26.1.0")
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			downloadDone <- err
+			return
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			downloadDone <- fmt.Errorf("unexpected status %d", resp.StatusCode)
+			return
+		}
+		buf := make([]byte, chunk1Size)
+		if _, err := io.ReadFull(resp.Body, buf); err != nil {
+			downloadDone <- err
+			return
+		}
+		close(readChunk1)
+		rest, err := io.ReadAll(resp.Body)
+		if err != nil {
+			downloadDone <- err
+			return
+		}
+		if len(rest) != chunk2Size {
+			downloadDone <- fmt.Errorf("rest len = %d, want %d", len(rest), chunk2Size)
+			return
+		}
+		downloadDone <- nil
+	}()
+
+	<-chunk1Sent
+	<-readChunk1
+
+	// 1. 下载进行中查询 /admin/api/live
+	liveReq, _ := http.NewRequest("GET", proxySrv.URL+"/admin/api/live", nil)
+	liveReq.Header.Set("Authorization", "Bearer "+token)
+	liveResp, err := http.DefaultClient.Do(liveReq)
+	if err != nil {
+		t.Fatalf("请求 /admin/api/live 失败: %v", err)
+	}
+	if cc := liveResp.Header.Get("Cache-Control"); cc != "no-store" {
+		t.Errorf("/admin/api/live Cache-Control = %q, want no-store", cc)
+	}
+	var snap liveSnapshot
+	if err := json.NewDecoder(liveResp.Body).Decode(&snap); err != nil {
+		liveResp.Body.Close()
+		t.Fatalf("解析 /admin/api/live 失败: %v", err)
+	}
+	liveResp.Body.Close()
+
+	if snap.Totals.Active != 1 || len(snap.ActiveTasks) != 1 {
+		t.Fatalf("下载进行中活跃任务异常: totals.active=%d len(activeTasks)=%d", snap.Totals.Active, len(snap.ActiveTasks))
+	}
+	if snap.Rate.TX <= 0 || snap.Rate.RX <= 0 {
+		t.Errorf("下载进行中速率应大于 0: tx=%v rx=%v", snap.Rate.TX, snap.Rate.RX)
+	}
+	if snap.Totals.TX < chunk1Size || snap.Totals.RX < chunk1Size {
+		t.Errorf("下载进行中会话流量偏小: tx=%d rx=%d, want >= %d", snap.Totals.TX, snap.Totals.RX, chunk1Size)
+	}
+	activeTask := snap.ActiveTasks[0]
+	if activeTask.Kind != "blob" || activeTask.Image != "library/alpine" || activeTask.Status != 200 {
+		t.Errorf("在途任务字段异常: %+v", activeTask)
+	}
+	if activeTask.Sent < chunk1Size || activeTask.Total != totalSize || activeTask.Progress <= 0 {
+		t.Errorf("在途任务进度异常: sent=%d total=%d progress=%v", activeTask.Sent, activeTask.Total, activeTask.Progress)
+	}
+	if len(snap.ClientIPs) != 1 || snap.ClientIPs[0].Bytes < chunk1Size {
+		t.Errorf("在途客户端 IP 流量缺失: %+v", snap.ClientIPs)
+	}
+	if len(snap.Images) != 1 || snap.Images[0].Key != "library/alpine" || snap.Images[0].Bytes < chunk1Size {
+		t.Errorf("在途镜像流量缺失: %+v", snap.Images)
+	}
+
+	// 2. 下载进行中查询 /admin/api/stats
+	statsReq, _ := http.NewRequest("GET", proxySrv.URL+"/admin/api/stats", nil)
+	statsReq.Header.Set("Authorization", "Bearer "+token)
+	statsResp, err := http.DefaultClient.Do(statsReq)
+	if err != nil {
+		t.Fatalf("请求 /admin/api/stats 失败: %v", err)
+	}
+	if cc := statsResp.Header.Get("Cache-Control"); cc != "no-store" {
+		t.Errorf("/admin/api/stats Cache-Control = %q, want no-store", cc)
+	}
+	var statsBody map[string]any
+	if err := json.NewDecoder(statsResp.Body).Decode(&statsBody); err != nil {
+		statsResp.Body.Close()
+		t.Fatalf("解析 /admin/api/stats 失败: %v", err)
+	}
+	statsResp.Body.Close()
+
+	if got := int64(statsBody["activeConns"].(float64)); got != 1 {
+		t.Errorf("下载进行中 stats.activeConns = %d, want 1", got)
+	}
+	if got := statsBody["bytesRate"].(float64); got <= 0 {
+		t.Errorf("下载进行中 stats.bytesRate = %v, want > 0", got)
+	}
+	if got := int64(statsBody["bytesSent"].(float64)); got < chunk1Size {
+		t.Errorf("下载进行中 stats.bytesSent = %d, want >= %d", got, chunk1Size)
+	}
+	if got := int64(statsBody["bytesReceived"].(float64)); got < chunk1Size {
+		t.Errorf("下载进行中 stats.bytesReceived = %d, want >= %d", got, chunk1Size)
+	}
+	clientIPsMap, _ := statsBody["clientIPs"].(map[string]any)
+	if len(clientIPsMap) != 1 {
+		t.Errorf("下载进行中 stats.clientIPs 应包含当前下载客户端: %+v", clientIPsMap)
+	}
+
+	// 放行剩余字节并等待下载完成
+	close(releaseChunk2)
+	if err := <-downloadDone; err != nil {
+		t.Fatalf("blob 下载失败: %v", err)
+	}
+
+	// 稍等服务端 middleware 完成 Finish 收尾
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if sc.GetActiveConns() == 0 && live.Snapshot().Totals.Active == 0 {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	// 3. 下载完成后核对最终统计（不能重复计账）
+	finalStats := sc.GetStats()
+	if got := finalStats["bytesSent"].(int64); got != totalSize {
+		t.Errorf("完成后 stats.bytesSent = %d, want %d", got, totalSize)
+	}
+	if got := finalStats["bytesReceived"].(int64); got != totalSize {
+		t.Errorf("完成后 stats.bytesReceived = %d, want %d", got, totalSize)
+	}
+	finalSnap := live.Snapshot()
+	if finalSnap.Totals.TX != totalSize || finalSnap.Totals.RX != totalSize {
+		t.Errorf("完成后 live totals = (tx=%d, rx=%d), want (%d, %d)", finalSnap.Totals.TX, finalSnap.Totals.RX, totalSize, totalSize)
+	}
+	if len(finalSnap.RecentTasks) == 0 || finalSnap.RecentTasks[0].Sent != totalSize || !finalSnap.RecentTasks[0].Finished {
+		t.Errorf("完成后 recentTasks 异常: %+v", finalSnap.RecentTasks)
 	}
 }

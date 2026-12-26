@@ -71,15 +71,65 @@ func findRegistryURL(host string) (*url.URL, error) {
 	return nil, fmt.Errorf("invalid registry [%s] given", host)
 }
 
+// redirectContextKey 在请求上下文中记录代理内部重定向状态（仅限单次请求链）。
+type redirectContextKey struct{}
+
+type redirectState struct {
+	redirected      bool
+	skipSharedCache bool
+}
+
+func redirectStateFromRequest(req *http.Request) redirectState {
+	if req == nil {
+		return redirectState{}
+	}
+	state, _ := req.Context().Value(redirectContextKey{}).(redirectState)
+	return state
+}
+
+// sanitizeURLForLog 去除 URL 中的用户凭据、查询参数与片段，避免将签名或令牌写入日志。
+func sanitizeURLForLog(u *url.URL) string {
+	if u == nil {
+		return ""
+	}
+	sanitized := url.URL{
+		Scheme: u.Scheme,
+		Host:   u.Host,
+		Path:   u.Path,
+	}
+	return sanitized.String()
+}
+
 // redirectTransport 包装 Transport 以支持在代理内部处理重定向
 type redirectTransport struct {
 	transport http.RoundTripper
+}
+
+func hasRequestBody(req *http.Request) bool {
+	if req == nil {
+		return false
+	}
+	if req.ContentLength != 0 || len(req.TransferEncoding) > 0 {
+		return true
+	}
+	return req.Body != nil && req.Body != http.NoBody
+}
+
+func isBodylessGetOrHead(req *http.Request) bool {
+	if req == nil {
+		return false
+	}
+	if req.Method != http.MethodGet && req.Method != http.MethodHead {
+		return false
+	}
+	return !hasRequestBody(req)
 }
 
 func (rt *redirectTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	// 跟踪重定向次数
 	redirectCount := 0
 	currentReq := req
+	state := redirectStateFromRequest(req)
 
 	for {
 		// 执行原始请求
@@ -102,9 +152,21 @@ func (rt *redirectTransport) RoundTrip(req *http.Request) (*http.Response, error
 		if err != nil {
 			return resp, nil // 返回原始响应，让客户端处理
 		}
+		resolvedURL := currentReq.URL.ResolveReference(redirectURL)
+		if resolvedURL.Scheme != "http" && resolvedURL.Scheme != "https" {
+			return resp, nil
+		}
 
-		// 如果重定向到相同的域名，返回响应让客户端处理
-		if redirectURL.Host == currentReq.URL.Host {
+		// 指向完全相同的 URL 时停止跟随，避免死循环
+		if resolvedURL.String() == currentReq.URL.String() {
+			return resp, nil
+		}
+
+		// 相对重定向和同主机重定向属于新增的内部跟随分支：
+		// 在关闭原响应体之前，限定仅对无请求体的 GET/HEAD 内部跟随；
+		// 其余方法或带请求体的请求直接原样返回重定向响应，避免丢弃流式上传数据。
+		newlyFollowed := !redirectURL.IsAbs() || strings.EqualFold(resolvedURL.Host, currentReq.URL.Host)
+		if newlyFollowed && !isBodylessGetOrHead(currentReq) {
 			return resp, nil
 		}
 
@@ -115,43 +177,69 @@ func (rt *redirectTransport) RoundTrip(req *http.Request) (*http.Response, error
 			return resp, nil
 		}
 
-		debugLog("following redirect", "count", redirectCount, "from", currentReq.URL.Host, "to", redirectURL.Host)
-
-		// 关闭原始响应体
-		resp.Body.Close()
+		debugLog("following redirect", "count", redirectCount, "from", currentReq.URL.Host, "to", resolvedURL.Host)
 
 		// 创建新的重定向请求（不能使用 req.Clone，因为会复制 RequestURI）
 		var body io.Reader
-		// 307和308重定向需要保持原始请求方法和请求体
-		if (resp.StatusCode == http.StatusTemporaryRedirect || resp.StatusCode == http.StatusPermanentRedirect) && currentReq.GetBody != nil {
-			bodyCopy, err := currentReq.GetBody()
-			if err == nil {
-				defer bodyCopy.Close()
-				body = bodyCopy
+		var bodyCloser io.Closer
+		// 307和308重定向需要保持原始请求方法和请求体；
+		// 若请求带请求体且无法无损重放，直接返回原始重定向响应给客户端。
+		if (resp.StatusCode == http.StatusTemporaryRedirect || resp.StatusCode == http.StatusPermanentRedirect) && hasRequestBody(currentReq) {
+			if currentReq.GetBody == nil {
+				return resp, nil
 			}
+			bodyCopy, err := currentReq.GetBody()
+			if err != nil {
+				return resp, nil
+			}
+			body = bodyCopy
+			bodyCloser = bodyCopy
 		}
-		redirectReq, err := http.NewRequest(currentReq.Method, location, body)
+		// 相对重定向和同主机重定向标记整条重定向链跳过共享缓存写入，
+		// 避免把原本不会落盘的响应或带鉴权语义的响应头写入共享缓存。
+		nextState := redirectState{
+			redirected:      true,
+			skipSharedCache: state.skipSharedCache || newlyFollowed,
+		}
+		nextCtx := context.WithValue(currentReq.Context(), redirectContextKey{}, nextState)
+
+		redirectReq, err := http.NewRequestWithContext(nextCtx, currentReq.Method, resolvedURL.String(), body)
 		if err != nil {
+			if bodyCloser != nil {
+				bodyCloser.Close()
+			}
 			slog.Error("failed to create redirect request", "error", err)
 			return resp, nil // 返回原始响应
 		}
 
+		// 确认会发起下一跳后再关闭原始响应体，保证未跟随或构造失败时响应体完整可读
+		resp.Body.Close()
+		if bodyCloser != nil {
+			defer bodyCloser.Close()
+		}
+
+		sameOrigin := resolvedURL.Scheme == currentReq.URL.Scheme && strings.EqualFold(resolvedURL.Host, currentReq.URL.Host)
 		// 复制原始请求的头部（除了 Host）
-		// 注意：不要复制 Authorization，因为 presigned URL 已经包含了签名，
-		// 额外的 header 会导致签名验证失败（如 Cloudflare R2 等）
+		// 注意：跨域重定向不要复制 Authorization，因为 presigned URL 已经包含了签名，
+		// 额外的 header 会导致签名验证失败（如 Cloudflare R2 等）；同源重定向则保留。
 		for k, v := range currentReq.Header {
 			// 跳过一些不应该复制的头部
 			lowerKey := strings.ToLower(k)
-			if lowerKey != "host" && lowerKey != "connection" && lowerKey != "authorization" {
-				redirectReq.Header[k] = v
+			if lowerKey == "host" || lowerKey == "connection" {
+				continue
 			}
+			if lowerKey == "authorization" && !sameOrigin {
+				continue
+			}
+			redirectReq.Header[k] = v
 		}
 
 		// 设置 Host header
-		redirectReq.Host = redirectURL.Host
+		redirectReq.Host = resolvedURL.Host
 
 		// 继续处理下一次重定向
 		currentReq = redirectReq
+		state = nextState
 	}
 }
 
@@ -226,8 +314,9 @@ func forward(c *gin.Context) {
 			req.URL.Host = defaultURL.Host
 			req.Host = defaultURL.Host
 
-			// 记录上游主机（用于统计）
+			// 记录上游主机（用于统计与实时任务展示）
 			c.Set("upstreamHost", defaultURL.Host)
+			metricNoteUpstream(c, defaultURL.Host)
 
 			// 检查是否为IP地址
 			host := c.Request.Host
@@ -249,6 +338,7 @@ func forward(c *gin.Context) {
 						req.URL.Host = u.Host
 						req.Host = u.Host
 						c.Set("upstreamHost", u.Host)
+						metricNoteUpstream(c, u.Host)
 					}
 				}
 			}
@@ -304,9 +394,26 @@ func forward(c *gin.Context) {
 				"to", fmt.Sprintf("%s://%s%s", req.URL.Scheme, req.URL.Host, req.URL.RequestURI()))
 		},
 		ModifyResponse: func(resp *http.Response) error {
-			// 匿名请求遇到 401 时记录日志
+			rState := redirectStateFromRequest(resp.Request)
+
+			// 匿名请求遇到 401 时记录日志；不输出完整重定向 URL 或查询参数，防止泄露签名参数
 			if resp.StatusCode == http.StatusUnauthorized {
-				slog.Warn("proxy received 401 Unauthorized", "url", resp.Request.URL.String())
+				if rState.redirected {
+					host := ""
+					if resp.Request != nil && resp.Request.URL != nil {
+						host = resp.Request.URL.Host
+					}
+					slog.Warn("proxy received 401 Unauthorized",
+						"host", host,
+						"path", c.Request.URL.Path,
+						"redirected", true)
+				} else {
+					var reqURL *url.URL
+					if resp.Request != nil {
+						reqURL = resp.Request.URL
+					}
+					slog.Warn("proxy received 401 Unauthorized", "url", sanitizeURLForLog(reqURL))
+				}
 			}
 
 			// 处理 Www-Authenticate header，修改 realm 地址到本服务
@@ -343,7 +450,7 @@ func forward(c *gin.Context) {
 			}
 
 			// 写入缓存（同步读取响应体，异步写入文件）
-			if CacheDir != "" {
+			if CacheDir != "" && !rState.skipSharedCache {
 				writeToCache(resp)
 			}
 
